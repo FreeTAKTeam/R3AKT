@@ -133,10 +133,10 @@ export default function Home() {
   const downloads = [
     { name: "REM", meta: `Android · ${remRelease.tag} · Complete / Light`, url: remRelease.notes },
     { name: "Fabric / RNS", meta: `${t("Stable", "Stabile")} · ${lxmfStable.tag}`, url: lxmfStable.notes },
-    { name: "YARA", meta: `Desktop beta · ${yaraRelease.tag}`, url: yaraRelease.notes },
+    { name: "YARA", meta: `Desktop alpha · ${yaraRelease.tag}`, url: yaraRelease.notes },
     { name: "ATN BinoX plugin", meta: `Android APK · ${remPluginVersions.atn}`, url: remAsset("atn-rangefinder.apk") },
     { name: "RCH Python", meta: `${t("Published", "Pubblicato")} · ${rchPython.tag}`, url: rchPython.notes },
-    { name: "RCH 3.0 Rust", meta: `Linux AMD64 · ${rchRust.tag.slice(1)}`, url: rchRust.notes },
+    { name: "RCH 3.0 Rust", meta: `Server + desktop · ${rchRust.tag.slice(1)}`, url: rchRust.notes },
   ];
 
   useEffect(() => {
@@ -329,10 +329,10 @@ export default function Home() {
             </div>
             <p className="product-type">MOBILE CLIENT / ANDROID</p>
             <h3>Reticulum Emergency Management</h3>
-            <p className="product-description">{t("The field application for communications, team location and a shared operational picture over Reticulum.", "L’applicazione da campo per comunicare, localizzare il team e mantenere un quadro operativo condiviso su Reticulum.")}</p>
+            <p className="product-description">{t("New to REM? Essential mode starts with chat, peers and SOS over TCP. Choose Full in setup for LoRa, team maps and location sharing.", "La modalità Essenziale offre chat, nodi e SOS via TCP. Per LoRa, mappe di squadra e condivisione della posizione scegli la modalità Completa.")}</p>
             <ul>
               <li><span>01</span> {t("Encrypted chat and peer discovery", "Chat cifrata e peer discovery")}</li>
-              <li><span>02</span> {t("Dashboard, events and team status", "Dashboard, eventi e stato del team")}</li>
+              <li><span>02</span> {t("Checklist templates and per-peer sync", "Modelli di checklist e sincronizzazione per nodo")}</li>
               <li><span>03</span> {t("Shared markers and provisional sensor geometry", "Marker condivisi e geometria dei sensori in anteprima")}</li>
               <li><span>04</span> {t("RNode and radio link support", "Supporto RNode e collegamenti radio")}</li>
             </ul>
@@ -354,8 +354,8 @@ export default function Home() {
             </div>
             <p className="product-type">COMMUNITY HUB / SERVER</p>
             <h3>Reticulum Community Hub</h3>
-            <p className="product-description">{t("The Python edition provides desktop packages. The separate RCH 3.0 Rust preview includes a matched server, UI, TAK service and Reticulum daemon in its current Linux AMD64 packages.", "L’edizione Python offre pacchetti desktop. L’anteprima separata RCH 3.0 Rust include server, interfaccia, servizio TAK e daemon Reticulum abbinati nei pacchetti Linux AMD64 attuali.")}</p>
-            <p className="rch-edition-note">{t("PUBLISHED", "PUBBLICATO")} / Python {rchPython.tag} · {t("PREVIEW", "ANTEPRIMA")} / Rust {rchRust.tag.slice(1)}</p>
+            <p className="product-description">{t("Test RCH 3.0 RC2 on a Windows or Linux desktop, or run the server on Windows, macOS, Linux or Raspberry Pi. Python 2.9 remains available for existing deployments.", "Prova RCH 3.0 RC2 su desktop Windows o Linux oppure avvia il server su Windows, macOS, Linux o Raspberry Pi. Python 2.9 resta disponibile per le installazioni esistenti.")}</p>
+            <p className="rch-edition-note">{t("PUBLISHED", "PUBBLICATO")} / Python {rchPython.tag} · RC / Rust {rchRust.tag.slice(1)}</p>
             <ul>
               <li><span>01</span> {t("Shared topics, groups and missions", "Topic, gruppi e missioni condivise")}</li>
               <li><span>02</span> {t("Telemetry and operational picture", "Telemetria e quadro operativo")}</li>
@@ -364,7 +364,7 @@ export default function Home() {
             </ul>
             <div className="product-links">
               <a href={rchPython.notes} target="_blank" rel="noreferrer"><DownloadIcon /> {t("Python release", "Release Python")}</a>
-              <a href={rchRust.notes} target="_blank" rel="noreferrer">{t("Rust preview", "Anteprima Rust")}</a>
+              <a href={rchRust.notes} target="_blank" rel="noreferrer">Rust RC2</a>
               <a href={RCH_REPO} target="_blank" rel="noreferrer"><GithubIcon /> Repository</a>
             </div>
           </article>
@@ -421,7 +421,7 @@ export default function Home() {
             <p className="section-kicker">05 / {t("HOW IT WORKS", "COME FUNZIONA")}</p>
             <h2>{t("A network that adapts", "Una rete che si adatta")}<br /><span>{t("to the available link.", "al collegamento disponibile.")}</span></h2>
           </div>
-          <p>{t("The Reticulum protocol is implemented here by FreeTAKTeam’s Fabric Rust stack. REM embeds it locally; the RCH 3.0 Rust preview uses the daemon and typed SDK; YARA uses the daemon’s HTTP/WebSocket adapter. Applications share the networking foundation while retaining their own workflows.", "Il protocollo Reticulum è implementato qui dallo stack Rust Fabric di FreeTAKTeam. REM lo integra localmente; l’anteprima Rust RCH 3.0 usa daemon e SDK tipizzato; YARA usa l’adattatore HTTP/WebSocket. Le applicazioni condividono la base di rete mantenendo i propri flussi.")}</p>
+          <p>{t("The Reticulum protocol is implemented here by FreeTAKTeam’s Fabric Rust stack. REM embeds it locally; the RCH 3.0 Rust RC2 uses the daemon and typed SDK; YARA uses the daemon’s HTTP/WebSocket adapter. Applications share the networking foundation while retaining their own workflows.", "Il protocollo Reticulum è implementato qui dallo stack Rust Fabric di FreeTAKTeam. REM lo integra localmente; RCH 3.0 Rust RC2 usa daemon e SDK tipizzato; YARA usa l’adattatore HTTP/WebSocket. Le applicazioni condividono la base di rete mantenendo i propri flussi.")}</p>
         </div>
 
         <div className="architecture-panel">
@@ -438,7 +438,7 @@ export default function Home() {
             <div className="arch-link"><i /><b>ROUTED</b><i /></div>
             <div className="arch-node endpoint">
               <span>03</span><i className="server-shape" />
-              <strong>RCH 3.0</strong><small>RUST EDITION / PREVIEW</small>
+              <strong>RCH 3.0</strong><small>RUST EDITION / RC2</small>
             </div>
           </div>
           <div className="transport-list">
