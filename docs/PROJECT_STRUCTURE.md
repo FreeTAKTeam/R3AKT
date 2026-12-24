@@ -19,6 +19,7 @@ packages/                     # Shared libraries
   r3akt-core/                 # Domain models, services, facades
   r3akt-protocol/             # Shared protocol models (AsyncAPI LXMF + OpenAPI HTTP mapping)
   r3akt-schemas/              # JSON schemas for commands and domain objects
+  r3akt-video/                # Rust crate: live video announcement, stream state and MediaMTX control
 configs/                      # Example configs and templates
   reticulum/                  # RNS interface configs
   r3akt/                      # Server and service configs
@@ -41,3 +42,4 @@ Notes:
 - Keep core bounded contexts inside `apps/server` by default; extract only when operationally justified.
 - Use `services/` for independently deployable auxiliary processes and optional extracted services.
 - Put reusable code in `packages/` to keep service boundaries clean.
+- Rust packages belong to the Cargo workspace at the root of the repo. Apps in other repos use them as Git dependencies pinned to a commit.
