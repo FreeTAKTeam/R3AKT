@@ -371,3 +371,28 @@ html[data-motion=paused] .hero-copy > * { animation: none !important; opacity: 1
 .hero-video-links { display: flex; flex-wrap: wrap; gap: 0 22px; }
 .hero-video-links .hero-trailer-link { font-size: 14px; }
 .sigil-video { scroll-margin-top: 94px; }
+
+/* Fabric page */
+.fabric-hero { min-height: 0; align-items: center; }
+.fabric-hero::after { content: "FABRIC"; }
+.fabric-hero .fabric-logo { width: min(100%, 330px); margin-bottom: 26px; }
+.fabric-hero h1 { font-size: clamp(30px,3.5vw,50px); line-height: 1.16; text-transform: none; }
+.fabric-section { padding: 90px 0; scroll-margin-top: 20px; }
+.fabric-section + .fabric-section { border-top: 1px solid var(--cui-line); }
+.fabric-code { position: relative; z-index: 2; min-width: 0; border: 1px solid var(--cui-border); background: linear-gradient(135deg,#0b293b,#071724); }
+.fabric-code p { margin: 0; padding: 12px 20px; border-bottom: 1px solid var(--cui-line); color: var(--cui-cyan); font: 10px var(--font-mono); letter-spacing: .1em; }
+.fabric-code pre { margin: 0; padding: 22px 20px; overflow-x: auto; color: #d1e8ee; font: 14px/1.8 var(--font-mono); }
+.fabric-links { display: flex; flex-wrap: wrap; gap: 14px 28px; margin-top: 26px; }
+.fabric-links a, .fabric-compatibility a { color: var(--cui-cyan); font: 12px/1.7 var(--font-mono); overflow-wrap: anywhere; }
+.fabric-panel { border: 1px solid var(--cui-border); background: linear-gradient(135deg,#0b293b,#071724); }
+.fabric-panel .rust-capabilities { border: 0; }
+.fabric-compatibility a { display: inline-block; margin-top: 18px; }
+.fabric-downloads { list-style: none; margin: 0; padding: 0; border: 1px solid var(--cui-line); }
+.fabric-downloads li { display: grid; grid-template-columns: 220px minmax(0,1fr); gap: 10px 24px; padding: 18px 22px; background: #091c2b; }
+.fabric-downloads li + li { border-top: 1px solid var(--cui-line); }
+.fabric-downloads strong { color: #e1faff; font-size: 16px; font-weight: 600; }
+.fabric-downloads span { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.fabric-downloads a { color: var(--cui-cyan); font: 12px/1.7 var(--font-mono); overflow-wrap: anywhere; }
+.fabric-page a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.fabric-page .button:hover, .fabric-page .brand:hover, .fabric-page .desktop-nav a:hover { text-decoration: none; }
+@media (max-width: 700px) { .fabric-section { padding: 60px 0; }.fabric-downloads li { grid-template-columns: 1fr; } }

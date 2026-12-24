@@ -6,6 +6,7 @@ import { normalizeBase } from "../scripts/pages-base.mjs";
 
 const root = path.resolve("dist");
 const html = readFileSync(path.join(root, "index.html"), "utf8");
+const fabricPage = readFileSync(path.join(root, "fabric/index.html"), "utf8");
 const notFound = readFileSync(path.join(root, "404.html"), "utf8");
 const base = normalizeBase(process.env.PAGES_BASE_PATH);
 const fabric = JSON.parse(readFileSync("app/fabric-release.json", "utf8"));
@@ -16,16 +17,16 @@ test("export includes meaningful content before JavaScript runs", () => {
   assert.ok(existsSync(path.join(root, ".nojekyll")));
 });
 
-test("both pages and CSS reference only existing files under the configured base", () => {
+test("every page and the CSS reference only existing files under the configured base", () => {
   const resolveAsset = url => {
     assert.ok(url.startsWith(base), `Missing base path: ${url}`);
     const relative = decodeURIComponent(url.slice(base.length).split(/[?#]/)[0]);
-    const file = path.resolve(root, relative || "index.html");
+    const file = path.resolve(root, relative === "" || relative.endsWith("/") ? `${relative}index.html` : relative);
     assert.ok(file.startsWith(root + path.sep), `Asset escapes the export: ${url}`);
     assert.ok(existsSync(file), `Missing file: ${url}`);
     return file;
   };
-  const urls = [...(html + notFound).matchAll(/(?:src|href)="(\/(?!\/)[^"#]*)"/g)].map(match => match[1]);
+  const urls = [...(html + fabricPage + notFound).matchAll(/(?:src|href)="(\/(?!\/)[^"#]*)"/g)].map(match => match[1]);
   assert.ok(urls.length > 5);
   const files = urls.map(resolveAsset);
   const stylesheets = files.filter(file => file.endsWith(".css"));
@@ -42,14 +43,35 @@ test("both pages and CSS reference only existing files under the configured base
 });
 
 test("every Fabric download points at the verified release", () => {
-  const links = [...html.matchAll(/href="(https:\/\/github\.com\/FreeTAKTeam\/LXMF-rs\/releases\/[^"]+)"/g)].map(match => match[1]);
-  assert.ok(links.length >= 4, `Only ${links.length} Fabric release links`);
+  const links = [...(html + fabricPage).matchAll(/href="(https:\/\/github\.com\/FreeTAKTeam\/LXMF-rs\/releases\/[^"]+)"/g)].map(match => match[1]);
+  assert.ok(links.length >= 4 + fabric.downloads.length, `Only ${links.length} Fabric release links`);
   for (const link of links) assert.match(link, new RegExp(`/releases/(tag|download)/${fabric.tag.replaceAll(".", "\\.")}(/|$)`));
 });
 
 test("page anchors have corresponding targets", () => {
-  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
-  for (const match of html.matchAll(/href="#([^"]+)"/g)) assert.ok(ids.has(match[1]), `Missing #${match[1]}`);
+  for (const [name, page] of Object.entries({ html, fabricPage })) {
+    const ids = new Set([...page.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
+    for (const match of page.matchAll(/href="#([^"]+)"/g)) assert.ok(ids.has(match[1]), `${name}: missing #${match[1]}`);
+  }
+  // Older links to the home page's Fabric sections keep working.
+  for (const id of ["rust-stack", "performance"]) assert.ok(html.includes(`id="${id}"`), `Missing #${id}`);
+});
+
+test("the Fabric page has its own metadata, content and links to and from R3AKT", () => {
+  const url = "https://freetakteam.github.io/R3AKT/fabric/";
+  const pick = (page, pattern) => page.match(pattern)?.[1];
+  for (const pattern of [/<title>([^<]+)</, /<meta name="description" content="([^"]+)"/]) {
+    assert.ok(pick(fabricPage, pattern), `Missing ${pattern}`);
+    assert.notEqual(pick(fabricPage, pattern), pick(html, pattern));
+  }
+  assert.ok(fabricPage.includes(`<link rel="canonical" href="${url}"`));
+  assert.ok(fabricPage.includes(`<meta property="og:url" content="${url}"`));
+  const image = pick(fabricPage, /<meta property="og:image" content="https:\/\/freetakteam\.github\.io\/R3AKT\/([^"]+)"/);
+  assert.ok(existsSync(path.join(root, image)), `Missing social image ${image}`);
+  assert.ok(readFileSync(path.join(root, "sitemap.xml"), "utf8").includes(`<loc>${url}</loc>`));
+  for (const text of ["FORMERLY LXMF-RS", "Reticulum networking and LXMF messaging in Rust.", "Get started", fabric.tag, `lxmf = &quot;${fabric.version}&quot;`]) assert.ok(fabricPage.includes(text), `Missing ${text}`);
+  assert.ok(html.includes(`href="${base}fabric/"`), "The home page must link to the Fabric page");
+  assert.ok(fabricPage.includes(`href="${base}"`), "The Fabric page must link back to R3AKT");
 });
 
 test("the export charts the corrected measurements and serves only the current benchmark files", () => {
