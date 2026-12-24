@@ -1,5 +1,5 @@
 import type { Language } from "./features";
-import { atnSetup, remAsset, remRelease, uasAlpha } from "./releases";
+import { atnSetup, rchRust, remAsset, remRelease, uasAlpha } from "./releases";
 
 type Copy = Record<Language, string>;
 type Device = { name: string; category: Copy; status: Copy; description: Copy; icon: "phone" | "radio" | "binoculars" | "watch" | "drone" | "sensor" | "computer"; url?: string };
@@ -10,7 +10,7 @@ const available: Device[] = [
   { name: "ATN BinoX 4K", category: { en: "Smart binoculars", it: "Binocolo smart" }, status: { en: "Published · REM plugin", it: "Pubblicato · Plugin REM" }, description: { en: "Use Bluetooth measurements to create REM map markers and display permitted points. Live video integration is in development.", it: "Usa le misurazioni Bluetooth per creare marker sulla mappa REM e mostrare i punti autorizzati. L’integrazione video in diretta è in sviluppo." }, icon: "binoculars", url: atnSetup },
   { name: "Amazfit T-Rex 2", category: { en: "Smartwatch", it: "Smartwatch" }, status: { en: "Preview · Watch app", it: "Anteprima · App orologio" }, description: { en: "REM Tactical and REM Sync show selected status on the watch. The Android Watch Status plugin is published; the companion and watch face are installed separately.", it: "REM Tactical e REM Sync mostrano alcuni stati sull’orologio. Il plugin Android Watch Status è pubblicato; companion e quadrante si installano separatamente." }, icon: "watch", url: "https://github.com/FreeTAKTeam/rem-tactical-trex2" },
   { name: "goTenna Mesh", category: { en: "Mesh radio", it: "Radio mesh" }, status: { en: "Preview · REM plugin beta", it: "Anteprima · Plugin REM beta" }, description: { en: "The optional plugin exchanges addressed chat, event codes and positions. Physical range and delivery still need qualification.", it: "Il plugin opzionale scambia chat indirizzate, codici evento e posizioni. Portata e consegna richiedono ancora prove sul campo." }, icon: "radio", url: remAsset("gotenna-mesh-beta.apk") },
-  { name: "Raspberry Pi 5", category: { en: "Edge computer", it: "Computer sul campo" }, status: { en: "YARA · RCH RC2", it: "YARA · RCH RC2" }, description: { en: "YARA preview builds are available for Raspberry Pi OS 64-bit. RCH RC2 includes a separate 64-bit server archive built on Ubuntu 22.04 ARM.", it: "Sono disponibili build di anteprima YARA per Raspberry Pi OS a 64 bit. RCH RC2 offre un archivio server separato a 64 bit compilato su Ubuntu 22.04 ARM." }, icon: "computer" },
+  { name: "Raspberry Pi 5", category: { en: "Edge computer", it: "Computer sul campo" }, status: { en: `YARA · RCH ${rchRust.label}`, it: `YARA · RCH ${rchRust.label}` }, description: { en: `YARA beta builds are available for Raspberry Pi OS 64-bit. RCH ${rchRust.label} includes a separate 64-bit server archive built on Ubuntu 22.04 ARM.`, it: `Sono disponibili build beta di YARA per Raspberry Pi OS a 64 bit. RCH ${rchRust.label} offre un archivio server separato a 64 bit compilato su Ubuntu 22.04 ARM.` }, icon: "computer" },
 ];
 
 const exploring: Device[] = [

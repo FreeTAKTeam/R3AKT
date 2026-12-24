@@ -9,7 +9,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "node scripts/prepare-benchmarks.mjs && node scripts/build-static.mjs",
     "start": "vite preview --host 127.0.0.1 --strictPort",
-    "test": "node --test tests/static-export.test.mjs",
+    "sync:fabric": "node scripts/sync-fabric-release.mjs",
+    "test": "node --test tests/fabric-release.test.mjs tests/static-export.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

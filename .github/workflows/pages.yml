@@ -6,6 +6,9 @@ on:
     paths:
       - 'website/**'
       - '.github/workflows/pages.yml'
+  # Picks up a new Fabric release once its release record names it.
+  schedule:
+    - cron: '17 5 * * *'
   workflow_dispatch:
 
 permissions:
@@ -35,6 +38,12 @@ jobs:
       - name: Configure Pages
         id: pages
         uses: actions/configure-pages@v5
+      # Stops here when the record or the release is invalid or unreachable. The deployed
+      # site then stays as it is, with the last verified data.
+      - name: Refresh the Fabric release data
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run sync:fabric
       - run: npm ci
       - run: npm run typecheck
       - name: Build and validate the Vite site
