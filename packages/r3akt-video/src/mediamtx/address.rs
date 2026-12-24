@@ -16,7 +16,19 @@ pub enum AddressError {
 /// Rejects an address with credentials, a query or a fragment, and plain http
 /// to anything but this machine.
 pub fn control_address(address: &str) -> Result<String, AddressError> {
-    let what = "the video API address";
+    server_address("the video API address", address)
+}
+
+/// The base address of the `MediaMTX` WebRTC server, without a trailing slash.
+///
+/// # Errors
+/// The same as [`control_address`].
+pub fn playback_address(address: &str) -> Result<String, AddressError> {
+    server_address("the video WebRTC address", address)
+}
+
+/// An address that the hub sends its key to.
+fn server_address(what: &'static str, address: &str) -> Result<String, AddressError> {
     let parts = parse(what, address)?;
     match parts.scheme {
         "https" => {}

@@ -18,7 +18,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 /// Far more than a hub registers; it only stops a server that never ends its list.
 const MAX_PAGES: u32 = 100;
 
-type Response = ureq::http::Response<ureq::Body>;
+pub(super) type Response = ureq::http::Response<ureq::Body>;
 
 /// Names the API call, never a key.
 #[derive(Debug, Error)]
@@ -68,20 +68,8 @@ impl MediaMtxClient {
     pub fn new(address: &str, hub_key: &str) -> Result<Self, AddressError> {
         Ok(Self {
             base: control_address(address)?,
-            authorization: format!("Basic {}", STANDARD.encode(format!("{USER}:{hub_key}"))),
-            agent: ureq::Agent::config_builder()
-                .timeout_global(Some(TIMEOUT))
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .proxy(None)
-                .tls_config(
-                    TlsConfig::builder()
-                        .provider(TlsProvider::NativeTls)
-                        .root_certs(RootCerts::PlatformVerifier)
-                        .build(),
-                )
-                .build()
-                .new_agent(),
+            authorization: authorization(hub_key),
+            agent: agent(TIMEOUT),
         })
     }
 
@@ -174,21 +162,49 @@ impl MediaMtxClient {
     }
 }
 
-fn answer(call: &str, reason: String) -> MediaMtxError {
+pub(super) fn authorization(hub_key: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{USER}:{hub_key}")))
+}
+
+/// Goes straight to the server, and checks its certificate as the system does.
+pub(super) fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
+pub(super) fn answer(call: &str, reason: String) -> MediaMtxError {
     MediaMtxError::Answer {
         call: call.to_owned(),
         reason,
     }
 }
 
-fn accepted(
+pub(super) fn reached(
     call: &str,
     response: Result<Response, ureq::Error>,
 ) -> Result<Response, MediaMtxError> {
-    let response = response.map_err(|source| MediaMtxError::Connection {
+    response.map_err(|source| MediaMtxError::Connection {
         call: call.to_owned(),
         source: Box::new(source),
-    })?;
+    })
+}
+
+pub(super) fn accepted(
+    call: &str,
+    response: Result<Response, ureq::Error>,
+) -> Result<Response, MediaMtxError> {
+    let response = reached(call, response)?;
     if response.status().is_success() {
         Ok(response)
     } else {
