@@ -1,6 +1,6 @@
 [package]
 name = "r3akt-video"
-version = "0.2.0"
+version = "0.3.0"
 description = "Live video shared by the R3AKT apps: the R3V/1 announcement, stream state and MediaMTX control"
 edition.workspace = true
 rust-version.workspace = true

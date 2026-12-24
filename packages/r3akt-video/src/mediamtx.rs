@@ -11,7 +11,7 @@ mod player;
 
 pub use access::{Access, AccessRequest};
 pub use address::{AddressError, control_address, playback_address, publish_address};
-pub use client::{MediaMtxClient, MediaMtxError};
+pub use client::{MediaMtxClient, MediaMtxError, ServerSetup, StreamFacts};
 pub use path::{publish_url, stream_id_from_path, stream_path};
 pub use player::{MAX_SDP_BYTES, MediaMtxPlayer, PlayError, Playback};
 

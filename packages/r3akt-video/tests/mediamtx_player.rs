@@ -97,3 +97,14 @@ fn a_playback_ends_once() {
     assert!(!error.to_string().contains(SESSION));
     assert!(player.stop(STREAM, "../../v3/config").is_err());
 }
+
+#[test]
+fn any_answer_but_a_proxys_shows_a_server() {
+    for (status, works) in [(200, true), (404, true), (401, true), (502, false)] {
+        let (player, _requests) = server(status, "", "");
+        assert_eq!(player.check().is_ok(), works, "{status}");
+    }
+    // Nothing listens on port 1.
+    let player = MediaMtxPlayer::new("http://127.0.0.1:1", "hub-key").expect("player");
+    assert!(player.check().is_err());
+}

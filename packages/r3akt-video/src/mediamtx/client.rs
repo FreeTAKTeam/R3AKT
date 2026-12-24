@@ -1,13 +1,13 @@
 //! The calls to the control API (v3, with the field names of v1.23.0). They
 //! block, so an async program makes them from a blocking thread.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -58,6 +58,96 @@ struct ActivePath {
     /// Replaces `ready`, which older servers send and newer ones deprecate.
     available: Option<bool>,
     ready: Option<bool>,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+/// Older servers leave some of these out, so none of them is needed.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ReportedFacts {
+    reader_count: u32,
+    inbound_bytes: u64,
+    recording: bool,
+    tracks2: Vec<Track>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Track {
+    codec: String,
+    codec_props: Option<CodecProps>,
+}
+
+#[derive(Deserialize)]
+struct CodecProps {
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// What the server says about a stream that can be read. Servers before v1.22.0
+/// leave some fields empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamFacts {
+    /// Everyone who reads the stream now.
+    pub viewers: u32,
+    /// Since the publisher connected. A bitrate is the difference between two looks.
+    pub received_bytes: u64,
+    pub recording: bool,
+    pub codec: Option<String>,
+    /// Width and height in pixels.
+    pub size: Option<(u32, u32)>,
+}
+
+impl StreamFacts {
+    /// Figures in a form that this client doesn't know stay empty. They are no
+    /// reason to lose sight of the stream.
+    fn read(entry: Map<String, Value>) -> Self {
+        let reported: ReportedFacts =
+            serde_json::from_value(Value::Object(entry)).unwrap_or_default();
+        let size = |track: &Track| {
+            let props = track.codec_props.as_ref()?;
+            Some((props.width?, props.height?))
+        };
+        // Only a picture has a size; the other tracks are sound or data.
+        let video = reported.tracks2.iter().find(|track| size(track).is_some());
+        Self {
+            viewers: reported.reader_count,
+            received_bytes: reported.inbound_bytes,
+            recording: reported.recording,
+            codec: video
+                .or(reported.tracks2.first())
+                .map(|track| track.codec.clone()),
+            size: video.and_then(size),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Info {
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalConfig {
+    rtmp: bool,
+    webrtc: bool,
+    auth_method: String,
+    #[serde(default, rename = "authHTTPAddress")]
+    auth_http_address: String,
+}
+
+/// How a server is set up, for a test of its address before a hub uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSetup {
+    pub version: String,
+    /// Publishers can send.
+    pub rtmp: bool,
+    /// Viewers can watch.
+    pub webrtc: bool,
+    /// Whom the server asks for access; None when it asks no other program.
+    pub access_address: Option<String>,
 }
 
 impl MediaMtxClient {
@@ -73,15 +163,45 @@ impl MediaMtxClient {
         })
     }
 
+    /// Reads the server's version.
+    ///
+    /// # Errors
+    /// Fails when the server does not answer or refuses the key.
+    pub fn version(&self) -> Result<String, MediaMtxError> {
+        self.get::<Info>("/v3/info", "/v3/info")
+            .map(|info| info.version)
+    }
+
+    /// Reads how the server is set up. Changes nothing.
+    ///
+    /// # Errors
+    /// The same as [`Self::version`].
+    pub fn setup(&self) -> Result<ServerSetup, MediaMtxError> {
+        let call = "/v3/config/global/get";
+        let version = self.version()?;
+        let config: GlobalConfig = self.get(call, call)?;
+        let asks = config.auth_method == "http" && !config.auth_http_address.is_empty();
+        Ok(ServerSetup {
+            version,
+            rtmp: config.rtmp,
+            webrtc: config.webrtc,
+            access_address: asks.then_some(config.auth_http_address),
+        })
+    }
+
     /// Makes the server's paths match the registered streams, and returns the
-    /// streams that can be read now. Adds what is missing, also after a server
-    /// restart, and removes the hub's own paths that no stream has any more.
+    /// streams that can be read now, each with what the server says about it.
+    /// Adds what is missing, also after a server restart, and removes the hub's
+    /// own paths that no stream has any more: that ends such a stream at once.
     /// Every other path stays as it is.
     ///
     /// # Errors
     /// Fails at the first call that fails. That says nothing about the streams:
     /// treat them as [`crate::MediaState::Unknown`].
-    pub fn sync(&self, streams: &BTreeSet<[u8; 8]>) -> Result<BTreeSet<[u8; 8]>, MediaMtxError> {
+    pub fn sync(
+        &self,
+        streams: &BTreeSet<[u8; 8]>,
+    ) -> Result<BTreeMap<[u8; 8], StreamFacts>, MediaMtxError> {
         let configured: BTreeSet<[u8; 8]> = self
             .list::<ConfiguredPath>("/v3/config/paths/list")?
             .iter()
@@ -96,9 +216,9 @@ impl MediaMtxClient {
         self.readable()
     }
 
-    fn readable(&self) -> Result<BTreeSet<[u8; 8]>, MediaMtxError> {
+    fn readable(&self) -> Result<BTreeMap<[u8; 8], StreamFacts>, MediaMtxError> {
         let call = "/v3/paths/list";
-        let mut readable = BTreeSet::new();
+        let mut readable = BTreeMap::new();
         for path in self.list::<ActivePath>(call)? {
             let Some(stream_id) = stream_id_from_path(&path.name) else {
                 continue;
@@ -108,7 +228,7 @@ impl MediaMtxClient {
                 answer(call, reason)
             })?;
             if state {
-                readable.insert(stream_id);
+                readable.insert(stream_id, StreamFacts::read(path.rest));
             }
         }
         Ok(readable)
@@ -137,22 +257,26 @@ impl MediaMtxClient {
         accepted(&call, response).map(|_| ())
     }
 
+    /// `call` names the call in an error, without its query.
+    fn get<T: DeserializeOwned>(&self, call: &str, target: &str) -> Result<T, MediaMtxError> {
+        let response = self
+            .agent
+            .get(format!("{}{target}", self.base))
+            .header("Authorization", &self.authorization)
+            .call();
+        let body = accepted(call, response)?
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_string()
+            .map_err(|error| answer(call, error.to_string()))?;
+        serde_json::from_str(&body).map_err(|error| answer(call, error.to_string()))
+    }
+
     fn list<T: DeserializeOwned>(&self, call: &str) -> Result<Vec<T>, MediaMtxError> {
         let mut items = Vec::new();
         for page in 0..MAX_PAGES {
-            let response = self
-                .agent
-                .get(format!("{}{call}?page={page}", self.base))
-                .header("Authorization", &self.authorization)
-                .call();
-            let body = accepted(call, response)?
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE_BYTES)
-                .read_to_string()
-                .map_err(|error| answer(call, error.to_string()))?;
-            let read: Page<T> =
-                serde_json::from_str(&body).map_err(|error| answer(call, error.to_string()))?;
+            let read: Page<T> = self.get(call, &format!("{call}?page={page}"))?;
             items.extend(read.items);
             if page + 1 >= read.page_count {
                 return Ok(items);
