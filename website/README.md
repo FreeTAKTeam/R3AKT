@@ -57,7 +57,19 @@ REM uses the [approved horizontal logo](https://github.com/FreeTAKTeam/reticulum
 
 The networking stack is presented as Fabric, formerly LXMF-rs. Its symbol and wordmark come from [the official Fabric assets](https://github.com/FreeTAKTeam/LXMF-rs/blob/44a16645c51b1ee0477f5d2621e5acc02b39660c/docs/fabric.md#brand-assets) and are served as optimized transparent PNGs. Keep technical package names, repository links, release tags and historical benchmark provenance aligned with their sources.
 
-Edit `app/releases.ts` for release tags and plugin versions, and `app/features.ts` for English/Italian descriptions, statuses and evidence links. `app/feature-roadmap.tsx` renders the filters and cards. Update the review date there whenever feature evidence is refreshed. Content is a reviewed snapshot.
+Edit `app/releases.ts` for REM, RCH, YARA and plugin versions, and `app/features.ts` for English/Italian descriptions, statuses and evidence links. In `app/releases.ts`, `fabric` on a product is the Fabric version that build ships with; change it only with that product's tag. `app/feature-roadmap.tsx` renders the filters and cards. Update the review date there whenever feature evidence is refreshed. Content is a reviewed snapshot.
+
+### Fabric release data
+
+`app/fabric-release.json` is generated from [Fabric's release record](https://github.com/FreeTAKTeam/LXMF-rs/blob/main/docs/releases/release-record.toml). Do not edit it by hand:
+
+```sh
+npm run sync:fabric
+```
+
+The script checks the record against the GitHub release (tag, publication state, prerelease flag, Linux and Windows archives, checksums) and records when it did so in `verifiedAt`. The published version, the reference baseline, the versions `main` is tested against and any prerelease are separate fields. On invalid, older or unavailable input it changes nothing and exits with an error.
+
+The Pages workflow runs it before every build and once a day, so the site picks up a new Fabric release without an edit. If the check fails, the job fails and the deployed site stays as it is. `fabricNotes` in `app/features.ts` describes one version; a newer release shows a general text until it is updated.
 
 | Status | Meaning |
 | --- | --- |
@@ -67,14 +79,13 @@ Edit `app/releases.ts` for release tags and plugin versions, and `app/features.t
 | Soon | Announced upcoming integration; release details are pending. |
 | Planned | Research or roadmap work, without a shipped integration. |
 
-Release and roadmap review: 13 November 2026.
+Release and roadmap review: 24 December 2026.
 
-- [RCH Python 2.9.6](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/2.9.6): published Python-based package and desktop distribution. Python remains the default; the optional Rust mission-sync bridge is disabled by default. This Published entry is distinct from the RCH 3.0 Rust Preview entry.
-
-- [LXMF-rs v0.16.1](https://github.com/FreeTAKTeam/LXMF-rs/releases/tag/v0.16.1) is the stable release. The [v0.16.2-rc.1 maintenance candidate](https://github.com/FreeTAKTeam/LXMF-rs/releases/tag/v0.16.2-rc.1) is listed separately under Preview.
-- [REM 1.6.2](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/tag/1.6.2) uses LXMF-rs 0.16.1, includes Complete and Light APKs, and introduces provisional R3S/1 sensor geometry. The [release manifest](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/download/1.6.2/release-manifest.json) records signed standalone APKs for Watch Status 1.1.5, ATN Rangefinder 0.4.5, BLE Heart Rate 1.0.1, and goTenna Mesh 0.2.0-beta.2. The goTenna beta remains under Preview. Hardware qualification limits and compatibility details are in the release notes.
-- [RCH 3.0.0-preview.38](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/v3.0.0-preview.38) ships Linux AMD64 archive and Debian packages with the matching LXMF-rs release candidate.
-- [YARA v1.0.0-beta.3](https://github.com/FreeTAKTeam/YARA/releases/tag/v1.0.0-beta.3) ships unsigned desktop beta builds with multiple identities and a Backbone Client interface. It stays under Preview.
+- [Fabric v0.20.0](https://github.com/FreeTAKTeam/LXMF-rs/releases/tag/v0.20.0) is the published release. Its reference baseline is Reticulum 1.5.2 and LXMF 0.9.6. It adds the network stamps of Reticulum 1.6.2 and the stamp and cost rules of LXMF 1.3.2, without claiming full parity.
+- [REM 1.9.5](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/tag/1.9.5) uses Fabric 0.19.0. Its [release manifest](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/download/1.9.5/release-manifest.json) records Watch Status 1.2.0, ATN Rangefinder 0.4.5, BLE Heart Rate 1.0.1 and goTenna Mesh 0.2.0-beta.2. The goTenna beta remains under Preview.
+- [RCH 3.0.0-rc.4](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/v3.0.0-rc.4) uses Fabric 0.20.0. Its notes call it a prerelease, so it stays under Preview.
+- [RCH Python 2.9.6](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/2.9.6) is the published Python edition. The optional Rust mission-sync bridge is disabled by default.
+- [YARA v2.0.0-beta.4](https://github.com/FreeTAKTeam/YARA/releases/tag/v2.0.0-beta.4) bundles Fabric 0.19.0 with YARA's patches. Its builds are unsigned, and it stays under Preview.
 - [REM Tactical T-Rex 2](https://github.com/FreeTAKTeam/rem-tactical-trex2) is in Preview, with documented builds for REM Tactical 1.3.29 and REM Sync 0.1.32. Zepp Store availability is unconfirmed. The Watch Status APK is a separate, published Android component.
 - [R3AKTClient](https://github.com/FreeTAKTeam/R3AKTClient) is the shared Rust crate source for REM and RCH. Drone command and control remains in development; provisional sensor geometry does not establish drone control.
 
@@ -85,13 +96,16 @@ Release and roadmap review: 13 November 2026.
 app/page.tsx                  Existing landing page and language switch
 app/rust-stack.tsx             Prominent Rust RNS foundation, capabilities and links
 app/releases.ts               Release tags, plugin versions and download links
+app/fabric-release.json       Verified Fabric release data; generated
 app/features.ts               Capability content, statuses and source links
 app/feature-roadmap.tsx        Filterable capability/roadmap section
 app/globals.css               Responsive visual system
 app/layout.tsx                Metadata and fonts
 public/                       Logos and favicon
+scripts/sync-fabric-release.mjs  Checks and refreshes the Fabric release data
 scripts/build-static.mjs      Vite build, home prerender and .nojekyll
 vite.config.ts                GitHub Pages base path and static HTML entries
+tests/fabric-release.test.mjs  Release record checks
 tests/static-export.test.mjs   Export content, asset paths and anchor checks
 dist/                         Generated website; not tracked
 ```

@@ -8,9 +8,10 @@ const root = path.resolve("dist");
 const html = readFileSync(path.join(root, "index.html"), "utf8");
 const notFound = readFileSync(path.join(root, "404.html"), "utf8");
 const base = normalizeBase(process.env.PAGES_BASE_PATH);
+const fabric = JSON.parse(readFileSync("app/fabric-release.json", "utf8"));
 
 test("export includes meaningful content before JavaScript runs", () => {
-  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", "v0.18.0", "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "v2.0.0-alpha.3", "Amazfit T-Rex 2", "1.9.3", "v3.0.0-rc.2", "In development", "R3AKT SIGIL", "R3AKT UAS", "0.1.0 (alpha)", "0.1.0-alpha.1", "srQTixyQQUE", "20 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
+  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", fabric.tag, "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "v2.0.0-beta.4", "Amazfit T-Rex 2", "1.9.5", "v3.0.0-rc.4", "In development", "R3AKT SIGIL", "R3AKT UAS", "0.1.0 (alpha)", "0.1.0-alpha.1", "srQTixyQQUE", "24 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
   assert.ok(!html.includes('name="codex-preview"'));
   assert.ok(existsSync(path.join(root, ".nojekyll")));
 });
@@ -38,6 +39,12 @@ test("both pages and CSS reference only existing files under the configured base
   }
   assert.ok(fonts, "The built CSS must reference bundled fonts");
   assert.ok(notFound.includes(`href="${base}"`), "404 must link back to the deployed home");
+});
+
+test("every Fabric download points at the verified release", () => {
+  const links = [...html.matchAll(/href="(https:\/\/github\.com\/FreeTAKTeam\/LXMF-rs\/releases\/[^"]+)"/g)].map(match => match[1]);
+  assert.ok(links.length >= 4, `Only ${links.length} Fabric release links`);
+  for (const link of links) assert.match(link, new RegExp(`/releases/(tag|download)/${fabric.tag.replaceAll(".", "\\.")}(/|$)`));
 });
 
 test("page anchors have corresponding targets", () => {
