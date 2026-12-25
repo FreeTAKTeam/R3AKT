@@ -10,7 +10,7 @@ const fabricNotes: { version: string; detail: Copy } = {
   version: "0.20.0",
   detail: { en: "Fabric 0.20.0 stamps its announces, path requests and Link requests, so Reticulum 1.6.2 nodes that enforce stamps accept them. The published Linux x86-64 archive passed all 12 daemon scenarios against Python Reticulum 1.6.2 and LXMF 1.3.2.", it: "Fabric 0.20.0 aggiunge gli stamp ad annunci, richieste di percorso e richieste di Link, così i nodi Reticulum 1.6.2 che li richiedono li accettano. L’archivio Linux x86-64 pubblicato ha superato tutti i 12 scenari del daemon con Reticulum 1.6.2 e LXMF 1.3.2 in Python." },
 };
-const fabricDetail: Copy = fabricNotes.version === fabric.version ? fabricNotes.detail : { en: "The release notes list what changed in this version.", it: "Le note di rilascio elencano le novità di questa versione." };
+export const fabricDetail: Copy = fabricNotes.version === fabric.version ? fabricNotes.detail : { en: "The release notes list what changed in this version.", it: "Le note di rilascio elencano le novità di questa versione." };
 
 export const statusLabels: Record<Status, Copy> = {
   published: { en: "Published", it: "Pubblicato" },

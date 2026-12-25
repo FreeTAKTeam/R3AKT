@@ -1,6 +1,6 @@
 # R3AKT — Sovereign Situational Awareness
 
-English/Italian public information site for the R3AKT ecosystem: LXMF-rs / Rust RNS, REM, RCH, YARA, wearables, sensors and planned integrations. Built with React and Vite. The build prerenders the home page and the deployed site needs only a static web host.
+English/Italian public information site for the R3AKT ecosystem: LXMF-rs / Rust RNS, REM, RCH, YARA, wearables, sensors and planned integrations. Built with React and Vite. The build prerenders the home page and the [Fabric page](https://freetakteam.github.io/R3AKT/fabric/), and the deployed site needs only a static web host.
 
 ## Run locally
 
@@ -93,7 +93,10 @@ Release and roadmap review: 24 December 2026.
 
 ```text
 .github/workflows/pages.yml   GitHub Pages build and deployment
-app/page.tsx                  Existing landing page and language switch
+app/page.tsx                  Home page
+fabric/index.html             Fabric page: title, description, canonical URL and social preview
+app/fabric-page.tsx           Fabric page content
+app/language.ts               Language switch, carried between pages with ?lang=it
 app/rust-stack.tsx             Prominent Rust RNS foundation, capabilities and links
 app/releases.ts               Release tags, plugin versions and download links
 app/fabric-release.json       Verified Fabric release data; generated
@@ -101,9 +104,9 @@ app/features.ts               Capability content, statuses and source links
 app/feature-roadmap.tsx        Filterable capability/roadmap section
 app/globals.css               Responsive visual system
 app/layout.tsx                Metadata and fonts
-public/                       Logos and favicon
+public/                       Logos, favicon, social preview and sitemap
 scripts/sync-fabric-release.mjs  Checks and refreshes the Fabric release data
-scripts/build-static.mjs      Vite build, home prerender and .nojekyll
+scripts/build-static.mjs      Vite build, prerendered pages and .nojekyll
 vite.config.ts                GitHub Pages base path and static HTML entries
 tests/fabric-release.test.mjs  Release record checks
 tests/static-export.test.mjs   Export content, asset paths and anchor checks
