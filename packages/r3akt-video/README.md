@@ -6,7 +6,7 @@ Live video shared by the R3AKT apps. LXMF carries only the news that a video exi
 |---|---|---|
 | R3V/1 message: encode and decode, described in [r3v-video.md](../../docs/architecture/r3v-video.md) | none | Every app that sends or receives it |
 | `StreamTracker`: when a stream has started or ended | none | The hub |
-| `mediamtx`: control API client, playback, access answers, stream paths and addresses | `mediamtx` | The hub |
+| `mediamtx`: control API client, live figures, setup check, playback, access answers, stream paths and addresses | `mediamtx` | The hub |
 
 The crate knows no app, database or Reticulum library, so it does not tie an app to a Fabric version. The app stores the state, picks the recipients and sends the bytes.
 

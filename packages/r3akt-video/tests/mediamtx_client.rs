@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use r3akt_video::mediamtx::{MediaMtxClient, stream_path};
+use r3akt_video::mediamtx::{MediaMtxClient, ServerSetup, StreamFacts, stream_path};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -15,6 +15,8 @@ struct Media {
     calls: Vec<String>,
     authorization: BTreeSet<String>,
     refuse: bool,
+    /// The answer of the server's own settings.
+    config: Value,
 }
 
 struct Server {
@@ -112,6 +114,16 @@ fn answer(media: &mut Media, method: &str, target: &str, body: &[u8]) -> (u16, V
         return (if known { 200 } else { 404 }, json!({}));
     }
     assert_eq!(method, "GET");
+    match path {
+        "/v3/info" => {
+            return (
+                200,
+                json!({"version": "v1.23.0", "started": "2026-12-24T12:00:00Z"}),
+            );
+        }
+        "/v3/config/global/get" => return (200, media.config.clone()),
+        _ => {}
+    }
     // One item a page, so that every list has to be followed.
     let page: usize = query
         .strip_prefix("page=")
@@ -190,8 +202,12 @@ fn a_stream_is_readable_when_the_server_says_so() {
         server.media().paths.insert(stream_path(ONE), entry);
         let expected = if readable { vec![ONE] } else { Vec::new() };
         assert_eq!(
-            client.sync(&streams).expect("sync"),
-            expected.into_iter().collect()
+            client
+                .sync(&streams)
+                .expect("sync")
+                .into_keys()
+                .collect::<Vec<_>>(),
+            expected
         );
     }
     let bare = json!({"name": stream_path(ONE)});
@@ -210,4 +226,74 @@ fn a_failed_call_is_an_error_without_the_key() {
     let client = MediaMtxClient::new("http://127.0.0.1:1", "hub-key").expect("client");
     let error = client.sync(&BTreeSet::new()).expect_err("no server");
     assert!(!format!("{error} {error:?}").contains("hub-key"));
+}
+
+/// The entry is what `MediaMTX` 1.23.0 answers for an RTMP publisher.
+#[test]
+fn a_live_stream_comes_with_its_facts() {
+    let server = Server::start();
+    let client = server.client();
+    let streams = BTreeSet::from([ONE, TWO]);
+    client.sync(&streams).expect("sync");
+    let entry = json!({
+        "name": stream_path(ONE), "confName": stream_path(ONE), "available": true,
+        "online": true, "onlineTime": "2026-12-24T12:00:00Z", "recording": true,
+        "source": {"type": "rtmpConn", "id": "0b9e8f3c-6c1a-4a57-9d0e-2f6f3f0c9a11"},
+        "tracks2": [
+            {"codec": "MPEG-4 Audio", "codecProps": {"sampleRate": 48000}},
+            {"codec": "H264", "codecProps": {"width": 1280, "height": 720, "profile": "High"}},
+            {"codec": "Generic", "codecProps": null},
+        ],
+        "readerCount": 2, "inboundBytes": 5_000_000_000_u64, "outboundBytes": 9,
+    });
+    server.media().paths.insert(stream_path(ONE), entry);
+    let old = json!({"name": stream_path(TWO), "ready": true, "tracks": ["H264"]});
+    server.media().paths.insert(stream_path(TWO), old);
+
+    let live = client.sync(&streams).expect("sync");
+    assert_eq!(
+        live[&ONE],
+        StreamFacts {
+            viewers: 2,
+            received_bytes: 5_000_000_000,
+            recording: true,
+            codec: Some("H264".into()),
+            size: Some((1280, 720)),
+        }
+    );
+    assert_eq!(live[&TWO], StreamFacts::default(), "an older server");
+
+    let later = json!({"name": stream_path(TWO), "available": true, "readerCount": "many"});
+    server.media().paths.insert(stream_path(TWO), later);
+    let live = client.sync(&streams).expect("sync");
+    assert_eq!(live[&TWO], StreamFacts::default(), "live all the same");
+}
+
+#[test]
+fn a_server_tells_how_it_is_set_up() {
+    let server = Server::start();
+    let client = server.client();
+    for (method, address, asked) in [
+        (
+            "http",
+            "https://hub.example.org/access",
+            Some("https://hub.example.org/access"),
+        ),
+        ("internal", "https://hub.example.org/access", None),
+        ("http", "", None),
+    ] {
+        server.media().config = json!({
+            "rtmp": true, "webrtc": false, "authMethod": method, "authHTTPAddress": address,
+        });
+        assert_eq!(
+            client.setup().expect("setup"),
+            ServerSetup {
+                version: "v1.23.0".into(),
+                rtmp: true,
+                webrtc: false,
+                access_address: asked.map(str::to_owned),
+            }
+        );
+    }
+    assert!(server.changes().is_empty(), "a look changes nothing");
 }

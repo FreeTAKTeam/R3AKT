@@ -59,6 +59,20 @@ impl MediaMtxPlayer {
         })
     }
 
+    /// Whether something answers at the address. Which stream can be watched, and
+    /// by whom, only [`Self::play`] tells.
+    ///
+    /// # Errors
+    /// Fails when nothing answers, or a proxy says that the server is away.
+    pub fn check(&self) -> Result<(), MediaMtxError> {
+        let call = "WebRTC address";
+        let response = reached(call, self.agent.get(format!("{}/", self.base)).call())?;
+        if response.status().is_server_error() {
+            return accepted(call, Ok(response)).map(|_| ());
+        }
+        Ok(())
+    }
+
     /// Passes on a viewer's SDP offer, which must hold all of its ICE
     /// candidates. The caller has checked that the viewer may watch the stream.
     ///
