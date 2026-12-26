@@ -1,13 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import FeatureRoadmap from "./feature-roadmap";
-import RustStack, { RNS_REPO } from "./rust-stack";
+import RustStack from "./rust-stack";
 import Performance from "./performance";
 import MotionEffects from "./motion-effects";
 import RemTutorials from "./rem-tutorials";
 import YouTubePlayer from "./youtube-player";
+import { BrandLogo } from "./brand";
 import FabricLogo from "./fabric-logo";
+import { pageLink, useLanguage } from "./language";
 import RemLogo from "./rem-logo";
 import { lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, yaraRelease } from "./releases";
 const BASE_PATH = import.meta.env.BASE_URL;
@@ -28,15 +30,6 @@ const videos = [
 
 function R3AKTName() {
   return <span className="r3akt-name">R<sup>3</sup>AKT</span>;
-}
-
-function BrandLogo({ decorative = false }: { decorative?: boolean }) {
-  return (
-    <span className="r3akt-logo">
-      <img className="r3akt-logo-symbol" src={`${BASE_PATH}r3akt-symbol.png`} alt="" width={256} height={256} />
-      <img className="r3akt-logo-wordmark" src={`${BASE_PATH}r3akt-wordmark.png`} alt={decorative ? "" : "R³AKT"} width={640} height={179} />
-    </span>
-  );
 }
 
 function ArrowIcon() {
@@ -125,7 +118,7 @@ const remScenarios = [
 ];
 
 export default function Home() {
-  const [language, setLanguage] = useState<"en" | "it">("en");
+  const [language, setLanguage] = useLanguage();
   const [trailerActive, setTrailerActive] = useState(false);
   const [sigilVideoActive, setSigilVideoActive] = useState(false);
   const t = (en: string, it: string) => language === "en" ? en : it;
@@ -140,10 +133,6 @@ export default function Home() {
     { name: "RCH 3.0 Rust", meta: `Server + desktop · ${rchRust.tag.slice(1)}`, url: rchRust.notes },
   ];
 
-  useEffect(() => {
-    document.documentElement.lang = language;
-  }, [language]);
-
   return (
     <main>
       <MotionEffects language={language} />
@@ -157,7 +146,7 @@ export default function Home() {
           <a href="#roadmap">{t("What’s new", "Novità")}</a>
           <a href="#hardware">Hardware</a>
           <a href="#use-cases">{t("Use cases", "Casi d’uso")}</a>
-          <a href="#rust-stack">Fabric</a>
+          <a href={pageLink("fabric/", language)}>Fabric</a>
           <a href="#manifesto">{t("Manifesto", "Manifesto")}</a>
           <a href="#performance">{t("Benchmarks", "Benchmark")}</a>
           <a href="#resources">{t("Resources", "Risorse")}</a>
@@ -191,7 +180,7 @@ export default function Home() {
             <a href="#roadmap">{t("What’s new", "Novità")}</a>
             <a href="#hardware">Hardware</a>
             <a href="#use-cases">{t("Use cases", "Casi d’uso")}</a>
-            <a href="#rust-stack">Fabric</a>
+            <a href={pageLink("fabric/", language)}>Fabric</a>
             <a href="#manifesto">{t("Manifesto", "Manifesto")}</a>
             <a href="#performance">{t("Benchmarks", "Benchmark")}</a>
             <a href="#resources">{t("Resources", "Risorse")}</a>
@@ -218,7 +207,7 @@ export default function Home() {
             <a className="button button-primary" href={remRelease.notes} target="_blank" rel="noreferrer">
               <DownloadIcon /> {t("Download REM for Android", "Scarica REM per Android")}
             </a>
-            <a className="button button-secondary" href="#rust-stack">
+            <a className="button button-secondary" href={pageLink("fabric/", language)}>
               {t("Explore Fabric", "Esplora Fabric")} <ArrowIcon />
             </a>
           </div>
@@ -480,7 +469,7 @@ export default function Home() {
             <p>{t("Download the application, install a hub or contribute directly to the code.", "Scarica l’applicazione, installa un hub o contribuisci direttamente al codice.")}</p>
           </div>
           <div className="resource-grid">
-            <a className="resource-card" href={RNS_REPO} target="_blank" rel="noreferrer">
+            <a className="resource-card" href={pageLink("fabric/", language)}>
               <span className="resource-icon"><GithubIcon /></span>
               <p>RUST RNS + LXMF</p><h3><FabricLogo /></h3>
               <small>{t("Our independent Reticulum implementation, published Rust libraries, SDK, daemons and interoperability evidence.", "La nostra implementazione indipendente di Reticulum, librerie Rust, SDK, daemon ed evidenze di interoperabilità.")}</small>
@@ -532,7 +521,7 @@ export default function Home() {
           <small>Fabric / Rust RNS · REM + RCH + YARA</small>
         </div>
         <div className="footer-links">
-          <a href={RNS_REPO}>Rust RNS / Fabric</a>
+          <a href={pageLink("fabric/", language)}>Fabric</a>
           <a href={REM_REPO}>REM</a><a href={RCH_REPO}>RCH</a><a href={yaraRelease.notes}>YARA</a><a href="#roadmap">Roadmap</a><a href="#manifesto">Manifesto</a><a href="#videos">Video</a><a href="#resources">Docs</a><a href="https://github.com/FreeTAKTeam">GitHub</a>
         </div>
         <p>Open source · See each project for its license</p>

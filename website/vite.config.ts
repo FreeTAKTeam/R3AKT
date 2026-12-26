@@ -9,7 +9,7 @@ export default defineConfig({
   appType: "mpa",
   build: {
     rollupOptions: {
-      input: ["index.html", "404.html"].map(name => fileURLToPath(new URL(name, import.meta.url))),
+      input: ["index.html", "fabric/index.html", "404.html"].map(name => fileURLToPath(new URL(name, import.meta.url))),
     },
   },
 });
