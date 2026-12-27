@@ -1,4 +1,4 @@
-import { fabric, lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, uasAlpha, yaraRelease } from "./releases";
+import { fabric, hudGuide, lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, uasAlpha, watchRelease, yaraRelease } from "./releases";
 
 export type Language = "en" | "it";
 type Copy = Record<Language, string>;
@@ -7,8 +7,8 @@ const rem = remRelease.repository;
 
 // Written for one Fabric version. A newer verified release shows the general text until this is updated.
 const fabricNotes: { version: string; detail: Copy } = {
-  version: "0.20.0",
-  detail: { en: "Fabric 0.20.0 stamps its announces, path requests and Link requests, so Reticulum 1.6.2 nodes that enforce stamps accept them. The published Linux x86-64 archive passed all 12 daemon scenarios against Python Reticulum 1.6.2 and LXMF 1.3.2.", it: "Fabric 0.20.0 aggiunge gli stamp ad annunci, richieste di percorso e richieste di Link, così i nodi Reticulum 1.6.2 che li richiedono li accettano. L’archivio Linux x86-64 pubblicato ha superato tutti i 12 scenari del daemon con Reticulum 1.6.2 e LXMF 1.3.2 in Python." },
+  version: "0.21.0",
+  detail: { en: "Fabric 0.21.0 fixes a security problem: a closed Link could still send or accept data under an all-zero key. Versions up to 0.20.0 are affected, so update. Relays also find destinations faster, and a peer that stops reading no longer holds up the whole node. The published Linux x86-64 archive passed all 12 daemon scenarios against Python Reticulum 1.6.2 and LXMF 1.3.2.", it: "Fabric 0.21.0 corregge un problema di sicurezza: un Link chiuso poteva ancora inviare o accettare dati con una chiave di soli zeri. Le versioni fino alla 0.20.0 sono interessate, quindi aggiorna. Inoltre i relay trovano le destinazioni più in fretta e un peer che smette di leggere non blocca più l’intero nodo. L’archivio Linux x86-64 pubblicato ha superato tutti i 12 scenari del daemon con Reticulum 1.6.2 e LXMF 1.3.2 in Python." },
 };
 export const fabricDetail: Copy = fabricNotes.version === fabric.version ? fabricNotes.detail : { en: "The release notes list what changed in this version.", it: "Le note di rilascio elencano le novità di questa versione." };
 
@@ -34,10 +34,28 @@ export const features: { id: string; name: string | Copy; type: string; status: 
     url: lxmfStable.repository + "/commits", link: {"en": "Recent commits", "it": "Ultime modifiche"},
   },
   {
+    id: "rdo", name: "Reticulum Distributed Objects", type: "FOUNDATION / SHARED KNOWLEDGE", status: "development", version: "Draft 0.4",
+    summary: { en: "Shared information with a clear owner.", it: "Informazioni condivise con un proprietario chiaro." },
+    detail: { en: "RDO is our open specification for sharing objects and their relationships across a Reticulum network. In Draft 0.4 each object has its own identity and one owner, who signs every change, so anyone can check a record even when it comes from a copy. The Rust implementation, rdo-core, is in Fabric’s source and is not on crates.io.", it: "RDO è la nostra specifica aperta per condividere oggetti e relazioni su una rete Reticulum. Nella Draft 0.4 ogni oggetto ha una propria identità e un solo proprietario, che firma ogni modifica: chiunque può verificare un record anche quando arriva da una copia. L’implementazione Rust, rdo-core, è nel sorgente di Fabric e non è su crates.io." },
+    url: "https://github.com/FreeTAKTeam/ReticulumDistributedObject", link: { en: "Read the specification", it: "Leggi la specifica" },
+  },
+  {
     id: "rem", name: "REM", type: "ANDROID / FIELD COORDINATION", status: "published", version: remRelease.tag,
-    summary: { en: "Turn plugins on from Settings.", it: "Attiva i plugin dalle Impostazioni." },
-    detail: { en: `REM Complete lists bundled and installed plugins together under Settings → Plugins, where you can activate, deactivate or uninstall each one. Peers can share Mission Library packages directly. Activation was tested on a Pixel 7 before release; the goTenna and heart-rate plugins have not been activated on a device yet. REM ${remRelease.tag} is built on Fabric ${remRelease.fabric}.`, it: `REM Complete elenca insieme i plugin inclusi e installati in Impostazioni → Plugin, dove puoi attivarli, disattivarli o disinstallarli. I peer possono condividere direttamente i pacchetti della Mission Library. L’attivazione è stata provata su un Pixel 7 prima del rilascio; quella dei plugin goTenna e frequenza cardiaca non è ancora stata provata su un dispositivo. REM ${remRelease.tag} usa Fabric ${remRelease.fabric}.` },
+    summary: { en: "A windshield display and your team’s live videos.", it: "Un display sul parabrezza e i video in diretta del team." },
+    detail: { en: `REM 1.10 adds Vehicle HUD and a Videos screen, covers all 120 codes of MECP v1.5.0 and does less work in the background. ${remRelease.tag} fixes a bug that could lose an event while saving it, so update from older versions. Several of these changes still need testing on phones. REM ${remRelease.tag} is built on Fabric ${remRelease.fabric}.`, it: `REM 1.10 aggiunge Vehicle HUD e la schermata Videos, copre tutti i 120 codici di MECP v1.5.0 e lavora meno in background. La ${remRelease.tag} corregge un errore che poteva far perdere un evento durante il salvataggio, quindi aggiorna dalle versioni precedenti. Diverse di queste novità vanno ancora provate sui telefoni. REM ${remRelease.tag} usa Fabric ${remRelease.fabric}.` },
     url: remRelease.notes, link: { en: "Release & Android downloads", it: "Release e download Android" },
+  },
+  {
+    id: "vehicle-hud", name: "Vehicle HUD", type: "ANDROID / REM PLUGIN", status: "published", version: "REM 1.10",
+    summary: { en: "Markers, events and chat on your windshield.", it: "Marker, eventi e chat sul parabrezza." },
+    detail: { en: "Lay the phone on the dashboard and read your heading, up to five markers ahead, your speed, the latest event and the last message, directly or mirrored in the glass. It is built into REM Complete and Light, with no extra APK: activate it in Settings → Plugins, in Full mode. The demo was tried in a vehicle on a Pixel 7; the daylight mode has not been checked in sunlight. It is a display aid, not a certified driving instrument.", it: "Appoggia il telefono sul cruscotto e leggi direzione, fino a cinque marker davanti a te, velocità, ultimo evento e ultimo messaggio, direttamente o riflessi sul vetro. È integrato in REM Complete e Light, senza APK aggiuntivi: attivalo in Impostazioni → Plugin, in modalità Completa. La demo è stata provata in un veicolo con un Pixel 7; la modalità diurna non è ancora stata verificata al sole. È un aiuto visivo, non uno strumento di guida certificato." },
+    url: hudGuide, link: { en: "Set up Vehicle HUD", it: "Configura Vehicle HUD" },
+  },
+  {
+    id: "live-video", name: { en: "Team live video", it: "Video in diretta del team" }, type: "RCH + REM / LIVE VIDEO", status: "preview", version: `RCH ${rchRust.label} + REM 1.10`,
+    summary: { en: "See what your team is streaming, together.", it: "Guarda insieme ciò che il team trasmette." },
+    detail: { en: `With a MediaMTX server, RCH ${rchRust.label} tells a team when a stream starts and shows all live videos on one wall in the browser. REM 1.10 lists the team’s videos and plays one at a time. The picture needs an IP network and never travels over LXMF or a radio link. REM does not send video yet. Live video has not been tested on a phone or with a drone.`, it: `Con un server MediaMTX, RCH ${rchRust.label} avvisa il team quando inizia una trasmissione e mostra tutti i video in diretta su un’unica parete nel browser. REM 1.10 elenca i video del team e ne riproduce uno alla volta. L’immagine richiede una rete IP e non passa mai su LXMF o su un collegamento radio. REM non invia ancora video. Il video in diretta non è ancora stato provato su un telefono né con un drone.` },
+    url: `${rchRust.repository}/blob/${rchRust.tag}/docs/video-server.md`, link: { en: "Set up the video server", it: "Configura il server video" },
   },
   {
     id: "rch-python", name: "RCH — Python edition", type: "PYTHON / COMMUNITY HUB", status: "published", version: rchPython.tag,
@@ -47,15 +65,15 @@ export const features: { id: string; name: string | Copy; type: string; status: 
   },
   {
     id: "rch-rust", name: "RCH 3.0 — Rust edition", type: "RUST / COMMUNITY HUB", status: "preview", version: rchRust.tag.slice(1),
-    summary: { en: "Release candidate 4 for servers and desktops.", it: "Quarta release candidate per server e desktop." },
-    detail: {"en": "Run the server on Windows x64, macOS Intel or Apple silicon, Linux AMD64 or 64-bit Raspberry Pi. Desktop installers cover Windows x64 and Linux x64. The desktop app leaves the TAK service off at startup. RC4 groups nearby events on the map, and markers unchanged for a day leave the web map but stay stored. Its SDK and daemon use Fabric 0.20.0.", "it": "Il server è disponibile per Windows x64, macOS Intel o Apple silicon, Linux AMD64 e Raspberry Pi a 64 bit. I pacchetti desktop supportano Windows x64 e Linux x64. All’avvio, l’app desktop lascia disattivato il servizio TAK. RC4 raggruppa gli eventi vicini sulla mappa; i marker invariati da un giorno spariscono dalla mappa web ma restano archiviati. SDK e daemon usano Fabric 0.20.0."},
+    summary: { en: "Release candidate 5 for servers and desktops.", it: "Quinta release candidate per server e desktop." },
+    detail: { en: `Run the server on Windows x64, macOS Intel or Apple silicon, Linux AMD64 or 64-bit Raspberry Pi. Desktop installers cover Windows x64 and Linux x64. ${rchRust.label} keeps taking in messages as its database grows, where RC4 could stop answering at about 430 MiB. It also searches large directories faster, adds live video and sends picture markers only to their team. Back up before upgrading: the database is converted at the first start. Its SDK and daemon use Fabric ${rchRust.fabric}.`, it: `Il server è disponibile per Windows x64, macOS Intel o Apple silicon, Linux AMD64 e Raspberry Pi a 64 bit. I pacchetti desktop supportano Windows x64 e Linux x64. ${rchRust.label} continua a ricevere messaggi mentre il database cresce, mentre RC4 poteva smettere di rispondere intorno ai 430 MiB. Cerca più in fretta nelle directory grandi, aggiunge il video in diretta e invia i marker con immagine solo al loro team. Fai un backup prima di aggiornare: il database viene convertito al primo avvio. SDK e daemon usano Fabric ${rchRust.fabric}.` },
     url: rchRust.notes, link: { en: "Server and desktop downloads", it: "Download per server e desktop" },
   },
   {
-    id: "yara", name: "YARA", type: "DESKTOP / RETICULUM MESSAGING", status: "preview", version: yaraRelease.tag,
-    summary: { en: "YARA 2 follows hub topics like channels.", it: "YARA 2 segue i topic dell’hub come canali." },
-    detail: { en: `The native Rust desktop client is in beta. Subscribe to the topics of a Reticulum Community Hub and chat in them from Messages, next to your text and voice conversations. The unsigned builds cover Windows x64, macOS, Linux x64 and 64-bit Raspberry Pi OS, and bundle Fabric ${yaraRelease.fabric} with YARA’s patches.`, it: `Il client desktop nativo in Rust è in beta. Iscriviti ai topic di un Reticulum Community Hub e partecipa da Messages, accanto alle conversazioni di testo e vocali. Le build non firmate sono per Windows x64, macOS, Linux x64 e Raspberry Pi OS a 64 bit, e includono Fabric ${yaraRelease.fabric} con le patch di YARA.` },
-    url: yaraRelease.notes, link: { en: "Download the desktop beta", it: "Scarica la beta desktop" },
+    id: "yara", name: "YARA", type: "DESKTOP / RETICULUM MESSAGING", status: "published", version: yaraRelease.tag,
+    summary: { en: "YARA 2, the native Rust client, is released.", it: "YARA 2, il client nativo in Rust, è stato rilasciato." },
+    detail: { en: `Chat with text, files, images and voice messages, follow the topics of a Reticulum Community Hub and see the peers your node can reach. A right click now copies messages and pastes text, and on Linux a goTenna Mesh radio can be connected. Unsigned builds cover Windows x64, macOS, Linux x64 and 64-bit Raspberry Pi OS. They bundle Fabric ${yaraRelease.fabric} with YARA’s patches, which includes its security fix.`, it: `Chatta con testo, file, immagini e messaggi vocali, segui i topic di un Reticulum Community Hub e guarda i peer raggiungibili dal tuo nodo. Ora il clic destro copia i messaggi e incolla il testo, e su Linux si può collegare una radio goTenna Mesh. Le build non firmate sono per Windows x64, macOS, Linux x64 e Raspberry Pi OS a 64 bit. Includono Fabric ${yaraRelease.fabric} con le patch di YARA, compresa la correzione di sicurezza.` },
+    url: yaraRelease.notes, link: { en: "Download YARA 2", it: "Scarica YARA 2" },
   },
   {
     id: "r3akt-uas", name: "R3AKT UAS", type: "ANDROID / DJI", status: "published", version: uasAlpha.version,
@@ -66,19 +84,19 @@ export const features: { id: string; name: string | Copy; type: string; status: 
   {
     id: "sigil", name: "R3AKT SIGIL", type: "RADIO / SDR GATEWAY", status: "published", version: "0.1.0 (alpha)",
     summary: { en: "SIGIL's first public alpha is now available.", it: "La prima alpha pubblica di SIGIL è ora disponibile." },
-    detail: { en: "The open-source project connects analog radio voice messaging with the R3AKT ecosystem. Watch the new demonstration of mesh messaging with an affordable Baofeng radio.", it: "Il progetto open source collega i messaggi vocali delle radio analogiche all’ecosistema R3AKT. Guarda la nuova dimostrazione di messaggistica mesh con una radio Baofeng economica." },
+    detail: { en: "The open-source project connects analog radio voice messaging with the R3AKT ecosystem. Watch the demonstration of mesh messaging with an affordable Baofeng radio.", it: "Il progetto open source collega i messaggi vocali delle radio analogiche all’ecosistema R3AKT. Guarda la dimostrazione di messaggistica mesh con una radio Baofeng economica." },
     url: "https://www.youtube.com/watch?v=srQTixyQQUE", link: { en: "Watch the SIGIL demonstration", it: "Guarda la dimostrazione di SIGIL" },
   },
   {
-    id: "trex", name: "Amazfit T-Rex 2", type: "WEARABLE / REM TACTICAL", status: "preview",
+    id: "trex", name: "Amazfit T-Rex 2 & T-Rex 3 Pro", type: "WEARABLE / REM TACTICAL", status: "published", version: watchRelease.tag,
     summary: { en: "Keep essential status on your wrist.", it: "Lo stato essenziale, al polso." },
-    detail: { en: "REM Tactical 1.3.29 and REM Sync 0.1.32 have documented Zepp build and setup steps. Tap REM on the watch to opt into live status through the companion and Android plugin. Compass, altitude, pressure, heart rate and battery work locally where supported. The source build is available; Zepp Store availability is unconfirmed.", it: "REM Tactical 1.3.29 e REM Sync 0.1.32 hanno istruzioni di compilazione e configurazione per Zepp. Tocca REM sul quadrante per attivare lo stato live tramite companion e plugin Android. Bussola, altitudine, pressione, frequenza cardiaca e batteria funzionano in locale dove supportati. Il sorgente è disponibile; la disponibilità nello Zepp Store non è confermata." },
-    url: "https://github.com/FreeTAKTeam/rem-tactical-trex2", link: { en: "Watch face & companion source", it: "Sorgente quadrante e companion" },
+    detail: { en: `REM Tactical ${watchRelease.tactical} shows the time, compass heading and REM status. Tap the compass to open REM Sync ${watchRelease.sync}, which shows nearby markers with distance and direction. The first GitHub release adds the 48 mm T-Rex 3 Pro next to the T-Rex 2. Live data needs REM’s Watch Status plugin on the phone. The files are Zepp distribution packages; Zepp Store availability is unconfirmed.`, it: `REM Tactical ${watchRelease.tactical} mostra ora, direzione della bussola e stato REM. Tocca la bussola per aprire REM Sync ${watchRelease.sync}, che mostra i marker vicini con distanza e direzione. La prima release su GitHub aggiunge il T-Rex 3 Pro da 48 mm accanto al T-Rex 2. I dati in diretta richiedono il plugin Watch Status di REM sul telefono. I file sono pacchetti di distribuzione Zepp; la disponibilità nello Zepp Store non è confermata.` },
+    url: watchRelease.notes, link: { en: "Watch apps release", it: "Release delle app per orologio" },
   },
   {
     id: "watch-plugin", name: "REM Watch Status plugin", type: "ANDROID / WEARABLE BRIDGE", status: "published", version: remPluginVersions.watch,
     summary: { en: "Bring REM status to the watch face.", it: "Porta lo stato REM sul quadrante." },
-    detail: { en: "The signed Android plugin ships with REM Complete and as a separate APK. It exposes connection, operator, team and event status locally to REM Sync, which relays it to the T-Rex 2 watch face. The Zepp companion and watch face are installed separately. Version 1.2.0 adds pairing with a matching six-digit number; the watch side does not support it yet, so pair manually for now.", it: "Il plugin Android firmato è incluso in REM Complete e disponibile come APK separato. Espone in locale lo stato di connessione, operatore, team ed eventi a REM Sync, che lo inoltra al quadrante T-Rex 2. Companion e quadrante Zepp si installano a parte. La versione 1.2.0 aggiunge l’associazione con un numero di sei cifre da confrontare; l’orologio non la supporta ancora, quindi per ora associa manualmente." },
+    detail: { en: "The signed Android plugin ships with REM Complete and as a separate APK. It exposes connection, operator, team and event status locally to REM Sync, which relays it to the watch. The Zepp apps are installed separately. Pair by comparing the six-digit number on both screens; this needs REM Sync 0.1.33 or newer.", it: "Il plugin Android firmato è incluso in REM Complete e disponibile come APK separato. Espone in locale lo stato di connessione, operatore, team ed eventi a REM Sync, che lo inoltra all’orologio. Le app Zepp si installano a parte. Per l’associazione confronta il numero di sei cifre sui due schermi; serve REM Sync 0.1.33 o successivo." },
     url: remAsset("watch-status.apk"), link: { en: "Download Watch Status APK", it: "Scarica l’APK Watch Status" },
   },
   {
@@ -113,7 +131,7 @@ export const features: { id: string; name: string | Copy; type: string; status: 
   {
     id: "plugins", name: "REM plugin system", type: "ANDROID / EXTENSIONS", status: "published",
     summary: { en: "Add a capability with explicit trust.", it: "Aggiungi capacità con fiducia esplicita." },
-    detail: { en: "REM Complete includes optional BLE Heart Rate, Watch Status, ATN Rangefinder and goTenna Mesh beta installers. Activate them from Settings → Plugins, or install each one from its separate APK. Approve the publisher and grant only the capabilities you want to enable.", it: "REM Complete include gli installer opzionali BLE Heart Rate, Watch Status, ATN Rangefinder e goTenna Mesh beta. Attivali da Impostazioni → Plugin, oppure installa i singoli APK separati. Approva l’editore e concedi solo i permessi per le funzioni che vuoi attivare." },
+    detail: { en: "REM Complete includes optional BLE Heart Rate, Watch Status, ATN Rangefinder and goTenna Mesh beta installers. Activate them from Settings → Plugins, or install each one from its separate APK. Vehicle HUD is built in and only needs activating. Approve the publisher and grant only the capabilities you want to enable.", it: "REM Complete include gli installer opzionali BLE Heart Rate, Watch Status, ATN Rangefinder e goTenna Mesh beta. Attivali da Impostazioni → Plugin, oppure installa i singoli APK separati. Vehicle HUD è già integrato e va solo attivato. Approva l’editore e concedi solo i permessi per le funzioni che vuoi attivare." },
     url: `${rem}/blob/${remRelease.tag}/docs/plugins/android-plugin-system.md`, link: { en: "Plugin system & SDK", it: "Sistema plugin e SDK" },
   },
   {

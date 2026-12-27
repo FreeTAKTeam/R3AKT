@@ -12,7 +12,7 @@ const base = normalizeBase(process.env.PAGES_BASE_PATH);
 const fabric = JSON.parse(readFileSync("app/fabric-release.json", "utf8"));
 
 test("export includes meaningful content before JavaScript runs", () => {
-  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", fabric.tag, "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "v2.0.0-beta.4", "Amazfit T-Rex 2", "1.9.5", "v3.0.0-rc.4", "In development", "R3AKT SIGIL", "R3AKT UAS", "0.1.0 (alpha)", "0.1.0-alpha.1", "srQTixyQQUE", "24 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
+  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", fabric.tag, "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "YARA/releases/tag/v2.0.0", "Amazfit T-Rex 2 &amp; T-Rex 3 Pro", "1.10.1", "v3.0.0-rc.5", "Vehicle HUD", "Team live video", "Reticulum Distributed Objects", "In development", "R3AKT SIGIL", "R3AKT UAS", "0.1.0 (alpha)", "0.1.0-alpha.1", "srQTixyQQUE", "27 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
   assert.ok(!html.includes('name="codex-preview"'));
   assert.ok(existsSync(path.join(root, ".nojekyll")));
 });
@@ -93,6 +93,13 @@ test("the export charts the corrected measurements and serves only the current b
   ].sort());
 });
 
+test("Vehicle HUD video is featured on the homepage and accessible from the hero", () => {
+  assert.ok(html.includes('id="hud-video"'));
+  assert.ok(html.includes('href="#hud-video"'));
+  assert.ok(html.includes("https://i.ytimg.com/vi/SE9Rwp8t3Dc/maxresdefault.jpg"));
+  assert.ok(html.includes("https://www.youtube.com/watch?v=SE9Rwp8t3Dc"));
+  assert.match(html, /href="[^"]+\/docs\/userManual\.md#vehicle-hud"/);
+});
 
 test("SIGIL video is featured on the homepage and accessible from the hero", () => {
   assert.ok(html.includes('id="sigil-video"'));

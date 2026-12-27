@@ -11,7 +11,7 @@ import { BrandLogo } from "./brand";
 import FabricLogo from "./fabric-logo";
 import { pageLink, useLanguage } from "./language";
 import RemLogo from "./rem-logo";
-import { lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, yaraRelease } from "./releases";
+import { hudGuide, lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, yaraRelease } from "./releases";
 const BASE_PATH = import.meta.env.BASE_URL;
 
 const REM_REPO = remRelease.repository;
@@ -20,9 +20,11 @@ const R3AKT_REPO = "https://github.com/FreeTAKTeam/R3AKTClient";
 // The manifesto lives with the Python edition; the Rust main branch does not carry it.
 const RCH_MANIFESTO = `${RCH_REPO}/blob/${rchPython.tag}/docs/Manifesto_Reticulum_Community_Hub.md`;
 const REVEAL_TRAILER_ID = "ywKSxWirQnU";
+const HUD_VIDEO_ID = "SE9Rwp8t3Dc";
 const SIGIL_VIDEO_ID = "srQTixyQQUE";
 
 const videos = [
+  { label: "REM // VEHICLE HUD", url: `https://www.youtube.com/watch?v=${HUD_VIDEO_ID}` },
   { label: "SIGIL // MESH MESSAGING", url: `https://www.youtube.com/watch?v=${SIGIL_VIDEO_ID}` },
   { label: "REM // FIELD OPERATIONS", url: "https://www.youtube.com/watch?v=CytmrXzpsps&list=PLZ5ClmhIPkfLwVjcc8HQM8EOYZ1vLepED&index=2" },
   { label: "R3AKT // RESILIENT NETWORK", url: "https://www.youtube.com/watch?v=5LzndFXAnT8" },
@@ -120,14 +122,16 @@ const remScenarios = [
 export default function Home() {
   const [language, setLanguage] = useLanguage();
   const [trailerActive, setTrailerActive] = useState(false);
+  const [hudVideoActive, setHudVideoActive] = useState(false);
   const [sigilVideoActive, setSigilVideoActive] = useState(false);
   const t = (en: string, it: string) => language === "en" ? en : it;
   const trailerLabel = t("Watch the reveal trailer", "Guarda il trailer di presentazione");
-  const sigilVideoLabel = t("Watch the new SIGIL video", "Guarda il nuovo video di SIGIL");
+  const hudVideoLabel = t("Watch the new Vehicle HUD video", "Guarda il nuovo video di Vehicle HUD");
+  const sigilVideoLabel = t("Watch the SIGIL video", "Guarda il video di SIGIL");
   const downloads = [
     { name: "REM", meta: `Android · ${remRelease.tag} · Complete / Light`, url: remRelease.notes },
     { name: "Fabric / RNS", meta: `${t("Stable", "Stabile")} · ${lxmfStable.tag}`, url: lxmfStable.notes },
-    { name: "YARA", meta: `Desktop beta · ${yaraRelease.tag}`, url: yaraRelease.notes },
+    { name: "YARA", meta: `Desktop · ${yaraRelease.tag}`, url: yaraRelease.notes },
     { name: "ATN BinoX plugin", meta: `Android APK · ${remPluginVersions.atn}`, url: remAsset("atn-rangefinder.apk") },
     { name: "RCH Python", meta: `${t("Published", "Pubblicato")} · ${rchPython.tag}`, url: rchPython.notes },
     { name: "RCH 3.0 Rust", meta: `Server + desktop · ${rchRust.tag.slice(1)}`, url: rchRust.notes },
@@ -212,6 +216,7 @@ export default function Home() {
             </a>
           </div>
           <div className="hero-video-links">
+            <a className="hero-trailer-link" href="#hud-video"><span aria-hidden="true">▶</span> {hudVideoLabel}</a>
             <a className="hero-trailer-link" href="#sigil-video"><span aria-hidden="true">▶</span> {sigilVideoLabel}</a>
             <a className="hero-trailer-link" href="#reveal-trailer"><span aria-hidden="true">▶</span> {trailerLabel}</a>
           </div>
@@ -271,13 +276,28 @@ export default function Home() {
         <span>OPEN SOURCE</span>
       </section>
 
+      <section className="reveal-trailer section-shell" id="hud-video" aria-labelledby="hud-video-title">
+        <div className="section-heading reveal-trailer-copy">
+          <div>
+            <p className="section-kicker">{t("LATEST VIDEO / REM 1.10", "ULTIMO VIDEO / REM 1.10")}</p>
+            <h2 id="hud-video-title">{t("Vehicle HUD: your team’s picture on the windshield", "Vehicle HUD: il quadro del team sul parabrezza")}</h2>
+          </div>
+          <p>{t("REM shows your heading, the markers ahead, your speed, the latest event and the last message on a phone lying on the dashboard. Read it directly or mirrored in the glass, also offline. Set it up while parked: it is a display aid, not a certified driving instrument.", "REM mostra direzione, marker davanti a te, velocità, ultimo evento e ultimo messaggio su un telefono appoggiato sul cruscotto. Leggilo direttamente o riflesso sul vetro, anche offline. Configuralo a veicolo fermo: è un aiuto visivo, non uno strumento di guida certificato.")}</p>
+          <div className="reveal-trailer-actions">
+            <a className="button button-secondary" href={`https://www.youtube.com/watch?v=${HUD_VIDEO_ID}`} target="_blank" rel="noreferrer">{t("Watch on YouTube", "Guarda su YouTube")}</a>
+            <a className="button button-secondary" href={hudGuide} target="_blank" rel="noreferrer">{t("Set up Vehicle HUD", "Configura Vehicle HUD")}</a>
+          </div>
+        </div>
+        <YouTubePlayer id={HUD_VIDEO_ID} title={hudVideoLabel} playLabel={hudVideoLabel} active={hudVideoActive} onPlay={() => setHudVideoActive(true)} featured />
+      </section>
+
       <section className="reveal-trailer section-shell sigil-video" id="sigil-video" aria-labelledby="sigil-video-title">
         <div className="section-heading reveal-trailer-copy">
           <div>
-            <p className="section-kicker">{t("LATEST VIDEO / SIGIL 0.1.0 ALPHA", "ULTIMO VIDEO / SIGIL 0.1.0 ALPHA")}</p>
+            <p className="section-kicker">{t("DEMONSTRATION / SIGIL 0.1.0 ALPHA", "DIMOSTRAZIONE / SIGIL 0.1.0 ALPHA")}</p>
             <h2 id="sigil-video-title">{t("SIGIL: mesh messaging with a Baofeng radio", "SIGIL: messaggistica mesh con una radio Baofeng")}</h2>
           </div>
-          <p>{t("A new demonstration of the open-source SIGIL project.", "Una nuova dimostrazione del progetto open source SIGIL.")}</p>
+          <p>{t("A demonstration of the open-source SIGIL project.", "Una dimostrazione del progetto open source SIGIL.")}</p>
           <a className="button button-secondary" href={`https://www.youtube.com/watch?v=${SIGIL_VIDEO_ID}`} target="_blank" rel="noreferrer">{t("Watch on YouTube", "Guarda su YouTube")}</a>
         </div>
         <YouTubePlayer id={SIGIL_VIDEO_ID} title={sigilVideoLabel} playLabel={sigilVideoLabel} active={sigilVideoActive} onPlay={() => setSigilVideoActive(true)} />
@@ -325,6 +345,7 @@ export default function Home() {
               <li><span>02</span> {t("Checklist templates and per-peer sync", "Modelli di checklist e sincronizzazione per nodo")}</li>
               <li><span>03</span> {t("Shared markers and provisional sensor geometry", "Marker condivisi e geometria dei sensori in anteprima")}</li>
               <li><span>04</span> {t("RNode and radio link support", "Supporto RNode e collegamenti radio")}</li>
+              <li><span>05</span> {t("Vehicle HUD and the team’s live videos", "Vehicle HUD e video in diretta del team")}</li>
             </ul>
             <div className="product-links">
               <a href={remAsset("rem-complete.apk")} target="_blank" rel="noreferrer"><DownloadIcon /> Complete APK</a>
@@ -351,6 +372,7 @@ export default function Home() {
               <li><span>02</span> {t("Telemetry and operational picture", "Telemetria e quadro operativo")}</li>
               <li><span>03</span> {t("Federation and TAK interoperability", "Federazione e interoperabilità TAK")}</li>
               <li><span>04</span> {t("Cross-platform server and desktop", "Server e desktop multipiattaforma")}</li>
+              <li><span>05</span> {t(`Live video wall in Rust ${rchRust.label}`, `Parete di video in diretta in Rust ${rchRust.label}`)}</li>
             </ul>
             <div className="product-links">
               <a href={rchPython.notes} target="_blank" rel="noreferrer"><DownloadIcon /> {t("Python release", "Release Python")}</a>

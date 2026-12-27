@@ -79,14 +79,15 @@ The Pages workflow runs it before every build and once a day, so the site picks 
 | Soon | Announced upcoming integration; release details are pending. |
 | Planned | Research or roadmap work, without a shipped integration. |
 
-Release and roadmap review: 24 December 2026.
+Release and roadmap review: 27 December 2026.
 
-- [Fabric v0.20.0](https://github.com/FreeTAKTeam/LXMF-rs/releases/tag/v0.20.0) is the published release. Its reference baseline is Reticulum 1.5.2 and LXMF 0.9.6. It adds the network stamps of Reticulum 1.6.2 and the stamp and cost rules of LXMF 1.3.2, without claiming full parity.
-- [REM 1.9.5](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/tag/1.9.5) uses Fabric 0.19.0. Its [release manifest](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/download/1.9.5/release-manifest.json) records Watch Status 1.2.0, ATN Rangefinder 0.4.5, BLE Heart Rate 1.0.1 and goTenna Mesh 0.2.0-beta.2. The goTenna beta remains under Preview.
-- [RCH 3.0.0-rc.4](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/v3.0.0-rc.4) uses Fabric 0.20.0. Its notes call it a prerelease, so it stays under Preview.
+- [Fabric v0.21.0](https://github.com/FreeTAKTeam/LXMF-rs/releases/tag/v0.21.0) is the published release. Its reference baseline is Reticulum 1.5.2 and LXMF 0.9.6. It fixes a security problem on closed Links and makes relays find destinations faster, without claiming full parity with Reticulum 1.6.2 or LXMF 1.3.2.
+- [REM 1.10.1](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/tag/1.10.1) uses Fabric 0.19.0. Its [release manifest](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/releases/download/1.10.1/release-manifest.json) records Watch Status 1.2.0, ATN Rangefinder 0.4.5, BLE Heart Rate 1.0.1 and goTenna Mesh 0.2.0-beta.2. The goTenna beta remains under Preview. [Vehicle HUD](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/blob/1.10.1/docs/plugins/vehicle-hud.md) is built into REM since 1.10.0, so it has no APK of its own.
+- [RCH 3.0.0-rc.5](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/v3.0.0-rc.5) uses Fabric 0.21.0. Its notes call it a prerelease, so it stays under Preview. So does live video, which needs it together with REM 1.10.
 - [RCH Python 2.9.6](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/releases/tag/2.9.6) is the published Python edition. The optional Rust mission-sync bridge is disabled by default.
-- [YARA v2.0.0-beta.4](https://github.com/FreeTAKTeam/YARA/releases/tag/v2.0.0-beta.4) bundles Fabric 0.19.0 with YARA's patches. Its builds are unsigned, and it stays under Preview.
-- [REM Tactical T-Rex 2](https://github.com/FreeTAKTeam/rem-tactical-trex2) is in Preview, with documented builds for REM Tactical 1.3.29 and REM Sync 0.1.32. Zepp Store availability is unconfirmed. The Watch Status APK is a separate, published Android component.
+- [YARA v2.0.0](https://github.com/FreeTAKTeam/YARA/releases/tag/v2.0.0) bundles Fabric 0.21.0 with YARA's patches. It is the first full release of YARA 2, so it moved to Published. Its builds are unsigned.
+- [REM Tactical 1.4.0 and REM Sync 0.2.0](https://github.com/FreeTAKTeam/rem-tactical-trex2/releases/tag/v1.4.0) support the T-Rex 2 and the 48 mm T-Rex 3 Pro. The release holds Zepp distribution packages, and Zepp Store availability is unconfirmed. The Watch Status APK is a separate, published Android component.
+- [RDO Draft 0.4](https://github.com/FreeTAKTeam/ReticulumDistributedObject) is a specification under development. Its Rust implementation is in Fabric's source and not on crates.io.
 - [R3AKTClient](https://github.com/FreeTAKTeam/R3AKTClient) is the shared Rust crate source for REM and RCH. Drone command and control remains in development; provisional sensor geometry does not establish drone control.
 
 ## Source structure
