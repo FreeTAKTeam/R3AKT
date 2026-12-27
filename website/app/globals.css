@@ -356,6 +356,7 @@ html[data-motion=paused] .hero-copy > * { animation: none !important; opacity: 1
   scroll-margin-top: 95px;
 }
 .reveal-trailer-copy { flex-direction: column; align-items: flex-start; gap: 24px; margin: 0; }
+.reveal-trailer-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .reveal-trailer .youtube-player { border: 1px solid var(--cui-line); box-shadow: var(--cui-glow); }
 .reveal-trailer .play-icon { width: 64px; height: 64px; font-size: 22px; }
 .hardware-catalog{margin-top:56px;padding:clamp(24px,4vw,48px);border:1px solid rgba(55,242,255,.25);background:linear-gradient(135deg,#0b2633,#071521);scroll-margin-top:95px}

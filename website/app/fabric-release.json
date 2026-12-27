@@ -1,7 +1,7 @@
 {
-  "version": "0.20.0",
-  "tag": "v0.20.0",
-  "date": "2026-12-23",
+  "version": "0.21.0",
+  "tag": "v0.21.0",
+  "date": "2026-12-26",
   "minimumRust": "1.89",
   "cratesIo": "complete",
   "baseline": {
@@ -16,11 +16,11 @@
   "checksums": [
     {
       "name": "SHA256SUMS.txt",
-      "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/SHA256SUMS.txt"
+      "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/SHA256SUMS.txt"
     },
     {
       "name": "SHA256SUMS-macos.txt",
-      "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/SHA256SUMS-macos.txt"
+      "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/SHA256SUMS-macos.txt"
     }
   ],
   "downloads": [
@@ -28,17 +28,17 @@
       "id": "linux-x86_64",
       "name": "Linux x86-64",
       "archive": {
-        "name": "fabric_0.20.0_linux-x86_64.tar.gz",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_linux-x86_64.tar.gz"
+        "name": "fabric_0.21.0_linux-x86_64.tar.gz",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_linux-x86_64.tar.gz"
       },
       "packages": [
         {
-          "name": "fabric_0.20.0_amd64.deb",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_amd64.deb"
+          "name": "fabric_0.21.0_amd64.deb",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_amd64.deb"
         },
         {
-          "name": "fabric_0.20.0_amd64.rpm",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_amd64.rpm"
+          "name": "fabric_0.21.0_amd64.rpm",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_amd64.rpm"
         }
       ]
     },
@@ -46,17 +46,17 @@
       "id": "linux-aarch64",
       "name": "Linux ARM64",
       "archive": {
-        "name": "fabric_0.20.0_linux-aarch64.tar.gz",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_linux-aarch64.tar.gz"
+        "name": "fabric_0.21.0_linux-aarch64.tar.gz",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_linux-aarch64.tar.gz"
       },
       "packages": [
         {
-          "name": "fabric_0.20.0_arm64.deb",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_arm64.deb"
+          "name": "fabric_0.21.0_arm64.deb",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_arm64.deb"
         },
         {
-          "name": "fabric_0.20.0_arm64.rpm",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_arm64.rpm"
+          "name": "fabric_0.21.0_arm64.rpm",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_arm64.rpm"
         }
       ]
     },
@@ -64,17 +64,17 @@
       "id": "linux-armv7",
       "name": "Linux ARMv7",
       "archive": {
-        "name": "fabric_0.20.0_linux-armv7.tar.gz",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_linux-armv7.tar.gz"
+        "name": "fabric_0.21.0_linux-armv7.tar.gz",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_linux-armv7.tar.gz"
       },
       "packages": [
         {
-          "name": "fabric_0.20.0_armhf.deb",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_armhf.deb"
+          "name": "fabric_0.21.0_armhf.deb",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_armhf.deb"
         },
         {
-          "name": "fabric_0.20.0_armhf.rpm",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_armhf.rpm"
+          "name": "fabric_0.21.0_armhf.rpm",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_armhf.rpm"
         }
       ]
     },
@@ -82,13 +82,13 @@
       "id": "windows-x86_64",
       "name": "Windows x86-64",
       "archive": {
-        "name": "fabric_0.20.0_windows-x86_64.zip",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_windows-x86_64.zip"
+        "name": "fabric_0.21.0_windows-x86_64.zip",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_windows-x86_64.zip"
       },
       "packages": [
         {
-          "name": "fabric_0.20.0_x64.msi",
-          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_x64.msi"
+          "name": "fabric_0.21.0_x64.msi",
+          "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_x64.msi"
         }
       ]
     },
@@ -96,8 +96,8 @@
       "id": "macos-aarch64",
       "name": "macOS Apple silicon",
       "archive": {
-        "name": "fabric_0.20.0_macos-aarch64.tar.gz",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_macos-aarch64.tar.gz"
+        "name": "fabric_0.21.0_macos-aarch64.tar.gz",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_macos-aarch64.tar.gz"
       },
       "packages": []
     },
@@ -105,11 +105,11 @@
       "id": "macos-x86_64",
       "name": "macOS Intel",
       "archive": {
-        "name": "fabric_0.20.0_macos-x86_64.tar.gz",
-        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.20.0/fabric_0.20.0_macos-x86_64.tar.gz"
+        "name": "fabric_0.21.0_macos-x86_64.tar.gz",
+        "url": "https://github.com/FreeTAKTeam/LXMF-rs/releases/download/v0.21.0/fabric_0.21.0_macos-x86_64.tar.gz"
       },
       "packages": []
     }
   ],
-  "verifiedAt": "2026-12-24T23:54:56.643Z"
+  "verifiedAt": "2026-12-27T11:31:37.432Z"
 }
