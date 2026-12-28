@@ -19,6 +19,7 @@ packages/                     # Shared libraries
   r3akt-core/                 # Domain models, services, facades
   r3akt-protocol/             # Shared protocol models (AsyncAPI LXMF + OpenAPI HTTP mapping)
   r3akt-schemas/              # JSON schemas for commands and domain objects
+  mecp/                       # Rust crate: MECP emergency message decoder and encoder
   r3akt-video/                # Rust crate: live video announcement, stream state and MediaMTX control
 configs/                      # Example configs and templates
   reticulum/                  # RNS interface configs
