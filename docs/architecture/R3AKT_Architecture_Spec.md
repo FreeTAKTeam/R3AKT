@@ -151,6 +151,7 @@ Auxiliary services interact with the core via **command, result, and event messa
 - `docs/adr/0001-hybrid-core-plus-auxiliary-services.md`
 - `docs/adr/0002-asyncapi-for-reticulum-openapi-for-http.md`
 - `docs/adr/0003-explicit-capability-authorization-on-every-command.md`
+- `docs/adr/0004-video-sending-and-video-sources-are-separate.md`
 
 ---
 
