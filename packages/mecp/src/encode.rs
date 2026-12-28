@@ -154,7 +154,7 @@ fn is_code(code: &str) -> bool {
 
 fn duration(minutes: u64) -> String {
     match (minutes / 60, minutes % 60) {
-        _ if minutes > 0 && minutes % 1440 == 0 => format!("{}d", minutes / 1440),
+        _ if minutes > 0 && minutes.is_multiple_of(1440) => format!("{}d", minutes / 1440),
         (0, rest) => format!("{rest}min"),
         (hours, 0) => format!("{hours}h"),
         (hours, rest) => format!("{hours}h{rest}min"),
