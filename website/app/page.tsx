@@ -11,7 +11,7 @@ import { BrandLogo } from "./brand";
 import FabricLogo from "./fabric-logo";
 import { pageLink, useLanguage } from "./language";
 import RemLogo from "./rem-logo";
-import { hudGuide, lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, yaraRelease } from "./releases";
+import { hudGuide, lxmfStable, rchPython, rchRust, remAsset, remPluginVersions, remRelease, uasAlpha, yaraRelease } from "./releases";
 const BASE_PATH = import.meta.env.BASE_URL;
 
 const REM_REPO = remRelease.repository;
@@ -20,10 +20,12 @@ const R3AKT_REPO = "https://github.com/FreeTAKTeam/R3AKTClient";
 // The manifesto lives with the Python edition; the Rust main branch does not carry it.
 const RCH_MANIFESTO = `${RCH_REPO}/blob/${rchPython.tag}/docs/Manifesto_Reticulum_Community_Hub.md`;
 const REVEAL_TRAILER_ID = "ywKSxWirQnU";
+const DRONE_VIDEO_ID = "pfzheybPAuM";
 const HUD_VIDEO_ID = "SE9Rwp8t3Dc";
 const SIGIL_VIDEO_ID = "srQTixyQQUE";
 
 const videos = [
+  { label: "R3AKT UAS // DRONE SEARCH", url: `https://www.youtube.com/watch?v=${DRONE_VIDEO_ID}` },
   { label: "REM // VEHICLE HUD", url: `https://www.youtube.com/watch?v=${HUD_VIDEO_ID}` },
   { label: "SIGIL // MESH MESSAGING", url: `https://www.youtube.com/watch?v=${SIGIL_VIDEO_ID}` },
   { label: "REM // FIELD OPERATIONS", url: "https://www.youtube.com/watch?v=CytmrXzpsps&list=PLZ5ClmhIPkfLwVjcc8HQM8EOYZ1vLepED&index=2" },
@@ -122,11 +124,13 @@ const remScenarios = [
 export default function Home() {
   const [language, setLanguage] = useLanguage();
   const [trailerActive, setTrailerActive] = useState(false);
+  const [droneVideoActive, setDroneVideoActive] = useState(false);
   const [hudVideoActive, setHudVideoActive] = useState(false);
   const [sigilVideoActive, setSigilVideoActive] = useState(false);
   const t = (en: string, it: string) => language === "en" ? en : it;
   const trailerLabel = t("Watch the reveal trailer", "Guarda il trailer di presentazione");
-  const hudVideoLabel = t("Watch the new Vehicle HUD video", "Guarda il nuovo video di Vehicle HUD");
+  const droneVideoLabel = t("Watch the new drone search video", "Guarda il nuovo video della ricerca con il drone");
+  const hudVideoLabel = t("Watch the Vehicle HUD video", "Guarda il video di Vehicle HUD");
   const sigilVideoLabel = t("Watch the SIGIL video", "Guarda il video di SIGIL");
   const downloads = [
     { name: "REM", meta: `Android · ${remRelease.tag} · Complete / Light`, url: remRelease.notes },
@@ -216,6 +220,7 @@ export default function Home() {
             </a>
           </div>
           <div className="hero-video-links">
+            <a className="hero-trailer-link" href="#drone-video"><span aria-hidden="true">▶</span> {droneVideoLabel}</a>
             <a className="hero-trailer-link" href="#hud-video"><span aria-hidden="true">▶</span> {hudVideoLabel}</a>
             <a className="hero-trailer-link" href="#sigil-video"><span aria-hidden="true">▶</span> {sigilVideoLabel}</a>
             <a className="hero-trailer-link" href="#reveal-trailer"><span aria-hidden="true">▶</span> {trailerLabel}</a>
@@ -276,10 +281,25 @@ export default function Home() {
         <span>OPEN SOURCE</span>
       </section>
 
+      <section className="reveal-trailer section-shell" id="drone-video" aria-labelledby="drone-video-title">
+        <div className="section-heading reveal-trailer-copy">
+          <div>
+            <p className="section-kicker">{t("LATEST VIDEO / R3AKT UAS ALPHA", "ULTIMO VIDEO / R3AKT UAS ALPHA")}</p>
+            <h2 id="drone-video-title">{t("R3AKT UAS: tactical shepherding with a drone", "R3AKT UAS: pastorizia tattica con un drone")}</h2>
+          </div>
+          <p>{t("Hector, a very large ram, has wandered off. Follow the search with R3AKT UAS, our drone app, and RCH, the team’s shared map: fly from the app, follow the drone on the map, mark what you find with a picture and stream live video to the hub. Markers and position travel over the mesh; video needs an ordinary internet connection. The app is an early alpha for testing.", "Hector, un ariete molto grosso, si è allontanato. Segui la ricerca con R3AKT UAS, la nostra app per droni, e RCH, la mappa condivisa del team: pilota dall’app, segui il drone sulla mappa, segna ciò che trovi con un’immagine e trasmetti video in diretta all’hub. Marker e posizione viaggiano sulla mesh; il video richiede una normale connessione Internet. L’app è una prima alpha per i test.")}</p>
+          <div className="reveal-trailer-actions">
+            <a className="button button-secondary" href={`https://www.youtube.com/watch?v=${DRONE_VIDEO_ID}`} target="_blank" rel="noreferrer">{t("Watch on YouTube", "Guarda su YouTube")}</a>
+            <a className="button button-secondary" href={uasAlpha.notes} target="_blank" rel="noreferrer">{t("Read the alpha notes", "Leggi le note dell’alpha")}</a>
+          </div>
+        </div>
+        <YouTubePlayer id={DRONE_VIDEO_ID} title={droneVideoLabel} playLabel={droneVideoLabel} active={droneVideoActive} onPlay={() => setDroneVideoActive(true)} featured />
+      </section>
+
       <section className="reveal-trailer section-shell" id="hud-video" aria-labelledby="hud-video-title">
         <div className="section-heading reveal-trailer-copy">
           <div>
-            <p className="section-kicker">{t("LATEST VIDEO / REM 1.10", "ULTIMO VIDEO / REM 1.10")}</p>
+            <p className="section-kicker">{t("DEMONSTRATION / REM 1.10", "DIMOSTRAZIONE / REM 1.10")}</p>
             <h2 id="hud-video-title">{t("Vehicle HUD: your team’s picture on the windshield", "Vehicle HUD: il quadro del team sul parabrezza")}</h2>
           </div>
           <p>{t("REM shows your heading, the markers ahead, your speed, the latest event and the last message on a phone lying on the dashboard. Read it directly or mirrored in the glass, also offline. Set it up while parked: it is a display aid, not a certified driving instrument.", "REM mostra direzione, marker davanti a te, velocità, ultimo evento e ultimo messaggio su un telefono appoggiato sul cruscotto. Leggilo direttamente o riflesso sul vetro, anche offline. Configuralo a veicolo fermo: è un aiuto visivo, non uno strumento di guida certificato.")}</p>
@@ -345,7 +365,7 @@ export default function Home() {
               <li><span>02</span> {t("Checklist templates and per-peer sync", "Modelli di checklist e sincronizzazione per nodo")}</li>
               <li><span>03</span> {t("Shared markers and provisional sensor geometry", "Marker condivisi e geometria dei sensori in anteprima")}</li>
               <li><span>04</span> {t("RNode and radio link support", "Supporto RNode e collegamenti radio")}</li>
-              <li><span>05</span> {t("Vehicle HUD and the team’s live videos", "Vehicle HUD e video in diretta del team")}</li>
+              <li><span>05</span> {t("Vehicle HUD on the windshield", "Vehicle HUD sul parabrezza")}</li>
             </ul>
             <div className="product-links">
               <a href={remAsset("rem-complete.apk")} target="_blank" rel="noreferrer"><DownloadIcon /> Complete APK</a>
