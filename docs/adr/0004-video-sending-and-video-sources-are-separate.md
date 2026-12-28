@@ -74,4 +74,4 @@ Java sender gets fixes but no new features. `VideoBroadcast` keeps its Java inte
 - [Live video in REM](https://github.com/FreeTAKTeam/reticulum_mobile_emergency_management/blob/main/docs/architecture/live-video.md)
 - [Video architecture issue in RCH](https://github.com/FreeTAKTeam/Reticulum-Community-Hub/issues/341), which this record narrows
 - [R3V/1](../architecture/r3v-video.md)
-- Device notes in [atn-rangefinder](https://github.com/FreeTAKTeam/atn-rangefinder): `docs/binox-wifi-interface.md` and `docs/nv30-wifi-interface.md`
+- Device notes in [atn-rangefinder](https://github.com/FreeTAKTeam/atn-rangefinder/tree/corvo/implement-adapter/docs), on the branch `corvo/implement-adapter`: `binox-wifi-interface.md` and `nv30-wifi-interface.md`
