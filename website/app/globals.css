@@ -372,6 +372,8 @@ html[data-motion=paused] .hero-copy > * { animation: none !important; opacity: 1
 .hero-video-links { display: flex; flex-wrap: wrap; gap: 0 22px; }
 .hero-video-links .hero-trailer-link { font-size: 14px; }
 .sigil-video { scroll-margin-top: 94px; }
+/* With an odd number of videos, the newest one takes the whole first row. */
+.video-card:first-child:nth-last-child(odd) { grid-column: 1 / -1; }
 
 /* Fabric page */
 .fabric-hero { min-height: 0; align-items: center; }

@@ -18,7 +18,7 @@ export const rchRust = { ...release("Reticulum-Community-Hub", "v3.0.0-rc.5"), l
 export { fabric };
 export const lxmfStable = release("LXMF-rs", fabric.tag);
 
-export const yaraRelease = { ...release("YARA", "v2.0.0"), fabric: "0.21.0" };
+export const yaraRelease = { ...release("YARA", "v2.0.1"), fabric: "0.21.0" };
 // One release holds both watch apps: REM Tactical carries the tag version, REM Sync its own.
 export const watchRelease = { ...release("rem-tactical-trex2", "v1.4.0"), tactical: "1.4.0", sync: "0.2.0" };
 export const uasAlpha = {
