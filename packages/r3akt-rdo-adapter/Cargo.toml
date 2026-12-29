@@ -1,0 +1,31 @@
+[package]
+name = "r3akt-rdo-adapter"
+version = "0.1.0"
+description = "R3AKT adapter for Fabric RDO (binding v2) with ontology codec, key persistence, closed-Fabric policy, and snapshot sidecar"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "r3akt-rdo-sidecar"
+path = "src/bin/r3akt-rdo-sidecar.rs"
+
+[dependencies]
+hex = "0.4"
+log = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rdo-core = { git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "de0d7cf767086aa4515390f24f97613db112078d", features = ["rns", "sqlite"] }
+rns-transport = { package = "reticulum-rs-transport", git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "de0d7cf767086aa4515390f24f97613db112078d" }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
