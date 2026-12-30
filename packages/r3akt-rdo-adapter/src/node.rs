@@ -340,9 +340,9 @@ impl RdoNode {
     ) {
         let mut last = self.last_announce.lock().await;
         if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_ANNOUNCE_INTERVAL {
-                tokio::time::sleep(MIN_ANNOUNCE_INTERVAL - elapsed).await;
+            let remaining = MIN_ANNOUNCE_INTERVAL.saturating_sub(prev.elapsed());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
             }
         }
         self.transport.send_announce(destination, None).await;

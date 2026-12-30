@@ -41,8 +41,9 @@ jobs:
           toolchain: "1.89"
           targets: aarch64-linux-android, aarch64-apple-ios
       - run: cargo check --workspace --all-features --locked
-      - run: cargo check --workspace --locked --target aarch64-linux-android
-      - run: cargo check --workspace --locked --target aarch64-apple-ios
+      # r3akt-rdo-adapter bundles C SQLite (rusqlite/bundled) and is desktop/sidecar-only.
+      - run: cargo check --workspace --exclude r3akt-rdo-adapter --locked --target aarch64-linux-android
+      - run: cargo check --workspace --exclude r3akt-rdo-adapter --locked --target aarch64-apple-ios
       - run: cargo doc --workspace --all-features --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
