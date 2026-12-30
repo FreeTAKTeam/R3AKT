@@ -14,15 +14,20 @@ use rdo_core::relation::RELATIONSHIP;
 use rdo_core::rns::offers::{Delivery, Outbox};
 use rdo_core::rns::records::{FetchLimits, RecordFetch, RecordService};
 use rdo_core::rns::references::ReferenceService;
-use rdo_core::rns::{OwnerService, call, object, public_identity, system_clock};
+use rdo_core::rns::{
+    DEFAULT_MAX_ACTIVE_OWNERS, KeyProvider, LazyOwnerConfig, OwnerMemoryStats, OwnerService,
+    RdoDestinationResolver, call, object, public_identity, system_clock,
+};
 use rdo_core::{
-    Destination, Digest, ObjectIdentity, OpResult, Owner, OwnerStatement, Policy, PublicIdentity,
-    Record, RecordStore, Relation, Relationship, Request, Revision, SigningIdentity, SqliteStore,
-    Status,
+    BoundedOwnerStore, DEFAULT_HISTORY_WINDOW, Destination, Digest, ObjectIdentity, OpResult,
+    Owner, OwnerStatement, Policy, PublicIdentity, Record, RecordStore, Relation, Relationship,
+    Request, Revision, SigningIdentity, SqliteStore, Status,
 };
 use rns_transport::identity::PrivateIdentity;
 use rns_transport::iface::tcp_client::TcpClient;
-use rns_transport::transport::{Transport, TransportConfig};
+use rns_transport::transport::{
+    LazyDestinationConfig, LazyDestinationStats, Transport, TransportConfig,
+};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 
@@ -55,10 +60,14 @@ pub struct RdoNodeConfig {
     pub peers: Vec<PublicIdentity>,
     /// Timeout used for path resolution, Link opens, batch reads, and offers.
     pub timeout: Duration,
+    /// Maximum number of lazily activated destinations and owners kept resident.
+    pub active_cap: usize,
+    /// Number of trailing revisions kept resident per lazily activated owner (`>= 1`).
+    pub history_window: usize,
 }
 
 impl RdoNodeConfig {
-    /// Creates a node configuration with default timeouts and no initial peers.
+    /// Creates a node configuration with default timeouts, lazy residency bounds, and no initial peers.
     #[must_use]
     pub fn new(label: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -67,6 +76,8 @@ impl RdoNodeConfig {
             hub_addr: None,
             peers: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
+            active_cap: DEFAULT_MAX_ACTIVE_OWNERS,
+            history_window: DEFAULT_HISTORY_WINDOW,
         }
     }
 }
@@ -156,6 +167,7 @@ pub struct RdoNode {
     twin_public: PublicIdentity,
     twin_id: Destination,
     timeout: Duration,
+    history_window: usize,
     keys: Arc<KeyStore>,
     store: Arc<SqliteStore>,
     policy: Arc<ClosedFabricPolicy>,
@@ -169,13 +181,13 @@ pub struct RdoNode {
 }
 
 impl RdoNode {
-    /// Starts the node, subscribes to `rdo.object` announces before registering/announcing local
-    /// objects, restores persisted owners and discovered foreign destinations, and spawns all
-    /// RDO services.
+    /// Starts the node in lazy mode by default: subscribes to `rdo.object` announces, wires
+    /// [`RdoDestinationResolver`] and [`OwnerService::with_lazy`] with bounded residency caps, and
+    /// spawns all RDO services without eagerly loading or registering owned objects from `SQLite`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `SQLite` databases cannot be opened or persisted object chains fail verification.
+    /// Returns an error if `SQLite` databases cannot be opened.
     pub async fn start(config: RdoNodeConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
         let keys_path = config.data_dir.join("keys.db");
@@ -196,6 +208,16 @@ impl RdoNode {
             false,
         )));
 
+        // Wire lazy destination resolution so owned objects activate on demand with bounded RAM.
+        let resolver = Arc::new(RdoDestinationResolver::new(store.clone(), keys.clone()));
+        transport.set_destination_resolver(
+            resolver,
+            LazyDestinationConfig {
+                max_active_destinations: config.active_cap,
+                ..LazyDestinationConfig::default()
+            },
+        );
+
         if let Some(hub) = &config.hub_addr {
             let client = TcpClient::new(hub.clone());
             transport
@@ -208,42 +230,28 @@ impl RdoNode {
         // Subscribe to announces BEFORE registering or announcing any object.
         let announce_rx = transport.recv_announces().await;
 
-        let owners = Arc::new(OwnerService::new(
+        let mut lazy_cfg = LazyOwnerConfig::new(store.clone(), keys.clone());
+        lazy_cfg.max_active_owners = config.active_cap;
+        lazy_cfg.history_window = config.history_window.max(1);
+        let history_window = lazy_cfg.history_window;
+        let owners = Arc::new(OwnerService::with_lazy(
             transport.clone(),
             policy.clone(),
             system_clock,
+            lazy_cfg,
         ));
 
         let discovered_set: BTreeSet<Destination> = keys.load_discovered()?.into_iter().collect();
         let discovered = Arc::new(StdMutex::new(discovered_set));
 
-        let mut outbox = Outbox::new(owners.clone(), twin_identity.clone());
-        let stored_keys = keys.load_object_keys()?;
-        let mut local_dests = BTreeSet::new();
-
-        for stored in stored_keys {
-            local_dests.insert(stored.destination);
-            let owner = Owner::open_object(stored.to_signing_identity(), store.clone())?;
-            owners.add(owner);
-            let obj_identity = stored.to_private_identity()?;
-            let dest = object::register(&transport, &obj_identity).await;
-            transport.send_announce(&dest, None).await;
-            if stored.is_relationship {
-                outbox.add(&stored.destination);
-            }
-        }
+        let outbox = Outbox::new(owners.clone(), twin_identity.clone());
 
         let record_service = RecordService::for_owner(owners.clone());
         let reference_service = ReferenceService::for_owner(owners.clone(), store.clone());
         let owner_service = owners.clone();
 
-        let announce_task = spawn_announce_listener(
-            announce_rx,
-            owners.clone(),
-            keys.clone(),
-            discovered.clone(),
-            local_dests,
-        );
+        let announce_task =
+            spawn_announce_listener(announce_rx, store.clone(), keys.clone(), discovered.clone());
 
         let services = vec![
             tokio::spawn(async move {
@@ -265,6 +273,7 @@ impl RdoNode {
             twin_public,
             twin_id,
             timeout: config.timeout,
+            history_window,
             keys,
             store,
             policy,
@@ -296,6 +305,36 @@ impl RdoNode {
         &self.label
     }
 
+    /// Returns point-in-time memory, residency, lease, and cache stats for [`OwnerService`].
+    #[must_use]
+    pub fn memory_stats(&self) -> OwnerMemoryStats {
+        self.owners.memory_stats()
+    }
+
+    /// Returns point-in-time lazy destination cache stats for the underlying `Transport`.
+    #[must_use]
+    pub fn lazy_destination_stats(&self) -> LazyDestinationStats {
+        self.transport.lazy_destination_stats()
+    }
+
+    /// Returns a handle to the backing [`SqliteStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
+    /// Returns a handle to the backing [`KeyStore`].
+    #[must_use]
+    pub fn keys(&self) -> &Arc<KeyStore> {
+        &self.keys
+    }
+
+    /// Returns a handle to the underlying `Transport`.
+    #[must_use]
+    pub fn transport(&self) -> &Arc<Transport> {
+        &self.transport
+    }
+
     /// Grants a peer Twin read, reference-lookup, and offer permissions under the closed-Fabric policy.
     ///
     /// # Errors
@@ -320,7 +359,8 @@ impl RdoNode {
             .collect()
     }
 
-    /// Announces all locally owned objects again (useful after connecting to a newly started relay).
+    /// Announces all locally owned objects again without leaving them pinned in transport RAM
+    /// (useful after connecting to a newly started relay).
     ///
     /// # Errors
     ///
@@ -328,10 +368,19 @@ impl RdoNode {
     pub async fn reannounce_all(&self) -> Result<()> {
         for stored in self.keys.load_object_keys()? {
             let obj_identity = stored.to_private_identity()?;
-            let dest = object::register(&self.transport, &obj_identity).await;
-            self.announce_paced(&dest).await;
+            self.announce_ephemeral(&obj_identity).await;
         }
         Ok(())
+    }
+
+    /// Briefly registers an object so `rns-transport`'s `AnnounceBroadcastPolicy` treats the
+    /// announce as local, sends the paced announce, then deregisters it so `pinned_destinations`
+    /// stays 0 and subsequent requests activate lazily through [`RdoDestinationResolver`].
+    async fn announce_ephemeral(&self, obj_identity: &PrivateIdentity) {
+        let registered = object::register(&self.transport, obj_identity).await;
+        self.announce_paced(&registered).await;
+        let addr = registered.lock().await.desc.address_hash;
+        self.transport.deregister_destination(&addr).await;
     }
 
     async fn announce_paced(
@@ -445,6 +494,7 @@ impl RdoNode {
     }
 
     /// Updates the `asset_status` of a locally owned `Asset` via a signed successor revision.
+    /// Works on pinned, cold, and previously evicted owned objects.
     ///
     /// # Errors
     ///
@@ -454,15 +504,15 @@ impl RdoNode {
         asset_dest: Destination,
         new_status: AssetStatus,
     ) -> Result<Digest> {
-        let owner = self
-            .owners
-            .owner(&asset_dest)
-            .ok_or_else(|| AdapterError::UnknownObject(object_iri(&asset_dest)))?;
+        let owners = self.owners.clone();
+        let store = self.store.clone();
+        let keys = self.keys.clone();
+        let history_window = self.history_window;
         let policy = self.policy.clone();
         let initiator = self.twin_public;
-        let keys = self.keys.clone();
 
         tokio::task::spawn_blocking(move || {
+            let owner = open_local_owner(&owners, &store, &keys, history_window, &asset_dest)?;
             let mut guard = owner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -498,25 +548,21 @@ impl RdoNode {
     }
 
     /// Issues a terminal `Request::withdraw` on a locally owned object.
+    /// Works on pinned, cold, and previously evicted owned objects.
     ///
     /// # Errors
     ///
     /// Returns an error if the object is unknown, already withdrawn, or rejected by policy.
     pub async fn withdraw_object(&self, object_dest: Destination) -> Result<Digest> {
-        let owner = self
-            .owners
-            .owner(&object_dest)
-            .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+        let owners = self.owners.clone();
+        let store = self.store.clone();
+        let keys = self.keys.clone();
+        let history_window = self.history_window;
         let policy = self.policy.clone();
         let initiator = self.twin_public;
-        let is_rel = {
-            let guard = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.head().relation().is_some()
-        };
 
-        let version = tokio::task::spawn_blocking(move || {
+        let (version, is_rel) = tokio::task::spawn_blocking(move || {
+            let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
             let mut guard = owner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -524,6 +570,7 @@ impl RdoNode {
             if head.is_withdrawal() {
                 return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
             }
+            let is_rel = head.relation().is_some();
             let now = system_clock();
             let req = Request::withdraw(random_request_id(), object_dest, head.id, now + 120);
             let encoded = guard
@@ -533,16 +580,85 @@ impl RdoNode {
             if result.status != Status::Applied {
                 return Err(AdapterError::OpStatus(result.status));
             }
-            result
+            let version = result
                 .version
-                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
+                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))?;
+            Ok((version, is_rel))
         })
-        .await?;
+        .await??;
 
         if is_rel {
             self.outbox.lock().await.add(&object_dest);
         }
-        version
+        Ok(version)
+    }
+
+    /// Sends a `Request::read` over the network to a remote object, exercising lazy destination
+    /// resolution and lazy owner activation on the remote node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if path resolution, Link establishment, or the RPC call fails.
+    pub async fn read_remote(&self, object_dest: Destination) -> Result<OpResult> {
+        let resolved = object::resolve(&self.transport, &object_dest, self.timeout).await?;
+        let link = object::open_link(
+            &self.transport,
+            &self.twin_identity,
+            &resolved,
+            self.timeout,
+        )
+        .await?;
+        let req = Request::read(random_request_id(), object_dest, system_clock() + 120);
+        let result = call(&self.transport, &link, &req, self.timeout).await;
+        let _ = self.transport.teardown_link(&link).await;
+        Ok(result?)
+    }
+
+    /// Fetches a single foreign object's current head record via `RecordFetch`, verifies its
+    /// signatures and `OwnerStatement`, and stores the replica in the shared `SqliteStore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if network resolution/fetch or local persistence fails.
+    pub async fn fetch_remote_record(&self, object_dest: Destination) -> Result<Option<Record>> {
+        let limits = FetchLimits {
+            timeout: self.timeout,
+            ..FetchLimits::default()
+        };
+        let resolved = object::resolve(&self.transport, &object_dest, self.timeout).await?;
+        let link = object::open_link(
+            &self.transport,
+            &self.twin_identity,
+            &resolved,
+            self.timeout,
+        )
+        .await?;
+        let mut fetch = RecordFetch::new([object_dest]);
+        let batch = fetch.next(&self.transport, &link, &limits).await;
+        let _ = self.transport.teardown_link(&link).await;
+        let Some(items) = batch? else {
+            return Ok(None);
+        };
+        for (item_dest, outcome) in items {
+            if let Outcome::Record(record) = outcome {
+                let owner_twin = record.statement().map(|s| s.twin().hash());
+                let sender = owner_twin.unwrap_or(item_dest);
+                let terms = rdo_core::store::Terms {
+                    sender,
+                    now: system_clock(),
+                    scope: rdo_core::store::Scope::Any,
+                    limits: rdo_core::store::ReplicaLimits::default(),
+                };
+                if self.store.keep(&[(*record).clone()], &terms)?.first() == Some(&true) {
+                    self.cache_record_metadata(&item_dest, &record)?;
+                    if let Some(twin) = owner_twin {
+                        self.set_peer_online(twin, true);
+                    }
+                    return Ok(Some(*record));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Sends a `Request::propose` over the network to a remote object (used to verify authorization checks).
@@ -592,7 +708,7 @@ impl RdoNode {
         };
 
         for dest in targets {
-            if self.owners.owner(&dest).is_some() {
+            if matches!(BoundedOwnerStore::exists(&*self.store, &dest), Ok(true)) {
                 continue;
             }
             let prev_owner = self.cached_owner_twin(&dest);
@@ -842,10 +958,9 @@ impl RdoNode {
         let statement = OwnerStatement::issue(&obj_signer, &self.twin_signing, system_clock());
         let mut owner = Owner::create_object(obj_signer, vec![genesis], self.store.clone())?;
         owner.set_statement(Some(statement))?;
+        drop(owner);
         cache_entity_meta(&self.keys, &dest, &body)?;
-        self.owners.add(owner);
-        let registered = object::register(&self.transport, &obj_priv).await;
-        self.announce_paced(&registered).await;
+        self.announce_ephemeral(&obj_priv).await;
         Ok(dest)
     }
 
@@ -866,14 +981,13 @@ impl RdoNode {
         let statement = OwnerStatement::issue(&obj_signer, &self.twin_signing, system_clock());
         let mut owner = Owner::create_object(obj_signer, vec![genesis], self.store.clone())?;
         owner.set_statement(Some(statement))?;
+        drop(owner);
         let meta = CachedRelationshipMeta {
             iri: object_iri(&dest),
             ..meta
         };
         self.keys.save_relationship_meta(&dest, &meta)?;
-        self.owners.add(owner);
-        let registered = object::register(&self.transport, &obj_priv).await;
-        self.announce_paced(&registered).await;
+        self.announce_ephemeral(&obj_priv).await;
         self.outbox.lock().await.add(&dest);
         Ok(dest)
     }
@@ -1017,12 +1131,33 @@ fn cache_entity_meta(keys: &KeyStore, dest: &Destination, body: &EntityBody) -> 
     )
 }
 
+fn open_local_owner(
+    owners: &OwnerService,
+    store: &Arc<SqliteStore>,
+    keys: &KeyStore,
+    history_window: usize,
+    dest: &Destination,
+) -> Result<Arc<StdMutex<Owner>>> {
+    if let Some(pinned) = owners.owner(dest) {
+        return Ok(pinned);
+    }
+    if !BoundedOwnerStore::exists(&**store, dest)? {
+        return Err(AdapterError::UnknownObject(object_iri(dest)));
+    }
+    let priv_id = keys
+        .object_key(dest)
+        .map_err(|e| AdapterError::Validation(e.0))?
+        .ok_or_else(|| AdapterError::UnknownObject(object_iri(dest)))?;
+    let signing = SigningIdentity::from_private_bytes(&priv_id.to_private_key_bytes());
+    let owner = Owner::open_object_window(signing, store.clone(), history_window)?;
+    Ok(Arc::new(StdMutex::new(owner)))
+}
+
 fn spawn_announce_listener(
     mut rx: broadcast::Receiver<rns_transport::transport::AnnounceEvent>,
-    owners: Arc<OwnerService>,
+    store: Arc<SqliteStore>,
     keys: Arc<KeyStore>,
     discovered: Arc<StdMutex<BTreeSet<Destination>>>,
-    local_dests: BTreeSet<Destination>,
 ) -> JoinHandle<()> {
     let expected_name_hash: [u8; 10] = sha256(RDO_OBJECT_FULL_NAME.as_bytes())[..10]
         .try_into()
@@ -1044,7 +1179,7 @@ fn spawn_announce_listener(
             else {
                 continue;
             };
-            if local_dests.contains(&object_addr) || owners.owner(&object_addr).is_some() {
+            if matches!(BoundedOwnerStore::exists(&*store, &object_addr), Ok(true)) {
                 continue;
             }
             let pub_id = public_identity(&desc.identity);
