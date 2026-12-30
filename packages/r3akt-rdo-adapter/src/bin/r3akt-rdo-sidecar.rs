@@ -498,14 +498,19 @@ async fn start_demo(data_dir: Option<PathBuf>) -> Result<DemoState, Box<dyn std:
 
     // Start all 3 nodes BEFORE publishing so announce subscriptions are live.
     let org1 = RdoNode::start(demo_node_config(
-        "org1-forestry",
+        "Forestry Dept",
         &root_dir.join("org1"),
         &hub,
     ))
     .await?;
-    let org2 = RdoNode::start(demo_node_config("org2-sar", &root_dir.join("org2"), &hub)).await?;
+    let org2 = RdoNode::start(demo_node_config(
+        "Mountain SAR",
+        &root_dir.join("org2"),
+        &hub,
+    ))
+    .await?;
     let org3 = RdoNode::start(demo_node_config(
-        "org3-incident-cmd",
+        "Incident Command",
         &root_dir.join("org3"),
         &hub,
     ))
