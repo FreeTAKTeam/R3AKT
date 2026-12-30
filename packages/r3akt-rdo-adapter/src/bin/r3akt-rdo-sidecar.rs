@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use r3akt_rdo_adapter::{
-    AdapterError, AssetStatus, EntityUpdate, RdoNode, RdoNodeConfig, TYPE_ASSET,
-    TYPE_ASSIGNED_ASSET, TYPE_MISSION, TYPE_ORGANIZATION, object_iri, parse_object_iri, twin_iri,
+    AdapterError, AssetStatus, DEFAULT_LISTEN, DEFAULT_REFRESH_INTERVAL_SECS, EntityUpdate,
+    KeyStore, RdoNode, RdoNodeConfig, TYPE_ASSET, TYPE_ASSIGNED_ASSET, TYPE_MISSION,
+    TYPE_ORGANIZATION, TwinConfig, object_iri, parse_object_iri, parse_public_identity_hex,
+    twin_iri, validate_loopback_listen,
 };
 use rand_core::OsRng;
 use rdo_core::{Destination, PublicIdentity};
@@ -23,7 +25,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
-const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 const DEFAULT_DEMO_LISTEN: &str = "127.0.0.1:18490";
 const DEFAULT_DATA_DIR: &str = "./rdo-data";
 const DEMO_NAME: &str = "fire-in-the-woods";
@@ -40,11 +41,15 @@ const FIRE_MISSION_LABEL: &str = "Fire in the Woods";
 const EXPECTED_FOREIGN_OBJECTS: usize = 10;
 
 struct Args {
-    listen: String,
+    config_path: Option<PathBuf>,
+    show_public_key: bool,
+    listen: Option<String>,
     data_dir: Option<PathBuf>,
-    label: String,
+    label: Option<String>,
     hub: Option<String>,
     peers: Vec<PublicIdentity>,
+    refresh_interval_secs: Option<u64>,
+    no_fetch_on_announce: bool,
     demo: bool,
 }
 
@@ -80,24 +85,51 @@ struct DemoState {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut config_path: Option<PathBuf> = None;
+    let mut show_public_key = false;
     let mut listen: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
-    let mut label = String::from("r3akt-node");
-    let mut hub = None;
+    let mut label: Option<String> = None;
+    let mut hub: Option<String> = None;
     let mut peers = Vec::new();
+    let mut refresh_interval_secs: Option<u64> = None;
+    let mut no_fetch_on_announce = false;
     let mut demo = false;
 
-    let mut iter = std::env::args().skip(1);
+    let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--config" => {
+                config_path = Some(PathBuf::from(
+                    iter.next().ok_or("missing value for --config")?,
+                ));
+            }
+            "--show-public-key" => show_public_key = true,
             "--listen" => listen = Some(iter.next().ok_or("missing value for --listen")?),
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(
                     iter.next().ok_or("missing value for --data-dir")?,
                 ));
             }
-            "--label" => label = iter.next().ok_or("missing value for --label")?,
+            "--label" => label = Some(iter.next().ok_or("missing value for --label")?),
             "--hub" => hub = Some(iter.next().ok_or("missing value for --hub")?),
+            "--refresh-interval-secs" => {
+                let raw = iter
+                    .next()
+                    .ok_or("missing value for --refresh-interval-secs")?;
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --refresh-interval-secs value '{raw}': {e}"))?;
+                refresh_interval_secs = Some(secs);
+            }
+            "--no-fetch-on-announce" => no_fetch_on_announce = true,
             "--demo" => {
                 let name = iter.next().ok_or("missing value for --demo")?;
                 if name != DEMO_NAME {
@@ -109,33 +141,96 @@ fn parse_args() -> Result<Args, String> {
             }
             "--peer-pub" => {
                 let raw = iter.next().ok_or("missing value for --peer-pub")?;
-                let bytes =
-                    hex::decode(&raw).map_err(|e| format!("invalid --peer-pub hex: {e}"))?;
-                let key: [u8; 64] = bytes
-                    .try_into()
-                    .map_err(|_| String::from("--peer-pub must be 64 bytes (128 hex chars)"))?;
-                peers.push(PublicIdentity(key));
+                let peer = parse_public_identity_hex(&raw)
+                    .map_err(|err| format!("invalid --peer-pub: {err}"))?;
+                peers.push(peer);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
 
-    let listen = listen.unwrap_or_else(|| {
-        if demo {
-            String::from(DEFAULT_DEMO_LISTEN)
-        } else {
-            String::from(DEFAULT_LISTEN)
-        }
-    });
+    if show_public_key && demo {
+        return Err(String::from("--show-public-key cannot be used with --demo"));
+    }
 
     Ok(Args {
+        config_path,
+        show_public_key,
         listen,
         data_dir,
         label,
         hub,
         peers,
+        refresh_interval_secs,
+        no_fetch_on_announce,
         demo,
     })
+}
+
+fn resolve_single_config(args: &Args) -> Result<(String, RdoNodeConfig), String> {
+    let (mut listen, mut config) = if let Some(path) = &args.config_path {
+        let file_cfg =
+            TwinConfig::from_file(path).map_err(|err| format!("failed to load config: {err}"))?;
+        let node_cfg = file_cfg
+            .to_node_config()
+            .map_err(|err| format!("invalid config: {err}"))?;
+        (file_cfg.listen, node_cfg)
+    } else {
+        let label = args
+            .label
+            .clone()
+            .unwrap_or_else(|| String::from("r3akt-node"));
+        let data_dir = args
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        let mut node_cfg = RdoNodeConfig::new(label, data_dir);
+        node_cfg.refresh_interval = Some(Duration::from_secs(DEFAULT_REFRESH_INTERVAL_SECS));
+        (String::from(DEFAULT_LISTEN), node_cfg)
+    };
+
+    if let Some(override_listen) = &args.listen {
+        listen.clone_from(override_listen);
+    }
+    if let Some(override_dir) = &args.data_dir {
+        config.data_dir.clone_from(override_dir);
+    }
+    if let Some(override_label) = &args.label {
+        config.label.clone_from(override_label);
+    }
+    if let Some(override_hub) = &args.hub {
+        config.hub_addr = Some(override_hub.clone());
+    }
+    if !args.peers.is_empty() {
+        config.peers.extend(args.peers.iter().copied());
+    }
+    if let Some(secs) = args.refresh_interval_secs {
+        config.refresh_interval = (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    if args.no_fetch_on_announce {
+        config.fetch_on_announce = false;
+    }
+
+    validate_loopback_listen(&listen).map_err(|err| err.to_string())?;
+    Ok((listen, config))
+}
+
+fn load_or_create_public_key_hex(args: &Args) -> Result<String, String> {
+    let (_listen, config) = resolve_single_config(args)?;
+    std::fs::create_dir_all(&config.data_dir)
+        .map_err(|err| format!("failed to create data dir: {err}"))?;
+    let keys = KeyStore::open_or_create(config.data_dir.join("keys.db"), &config.label)
+        .map_err(|err| format!("failed to open key store: {err}"))?;
+    Ok(keys.twin_public_key_hex())
+}
+
+fn handle_identity(node: &RdoNode) -> (&'static str, String) {
+    let body = serde_json::json!({
+        "twin_id": twin_iri(&node.twin_id()),
+        "label": node.label(),
+        "public_key": node.public_key_hex(),
+    });
+    ("200 OK", body.to_string())
 }
 
 fn json_error(message: &str) -> String {
@@ -860,6 +955,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         &state.source,
     ) {
         ("GET", "/healthz", _) => ("200 OK", String::from("{\"status\":\"ok\"}")),
+        ("GET", "/v1/rdo/identity", Source::Single(node)) => handle_identity(node),
+        ("GET", "/v1/rdo/identity", Source::Demo(demo)) => handle_identity(&demo.org3),
         ("POST", "/v1/rdo/objects", Source::Single(node)) => {
             handle_create_object(Arc::clone(node), &request.body).await
         }
@@ -895,6 +992,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         (
             _,
             "/healthz"
+            | "/v1/rdo/identity"
             | "/v1/rdo/snapshot"
             | "/v1/rdo/objects"
             | "/v1/rdo/objects/update"
@@ -1291,11 +1389,21 @@ async fn run_server(listener: TcpListener, state: Arc<AppState>) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(std::io::Error::other)?;
-    let listener = TcpListener::bind(&args.listen).await?;
+
+    if args.show_public_key {
+        let public_key = load_or_create_public_key_hex(&args).map_err(std::io::Error::other)?;
+        println!("{public_key}");
+        return Ok(());
+    }
 
     if args.demo {
+        let listen = args
+            .listen
+            .unwrap_or_else(|| String::from(DEFAULT_DEMO_LISTEN));
+        validate_loopback_listen(&listen).map_err(std::io::Error::other)?;
+        let listener = TcpListener::bind(&listen).await?;
         let demo = Arc::new(start_demo(args.data_dir).await?);
-        print_demo_banner(&args.listen, &demo);
+        print_demo_banner(&listen, &demo);
         let refresh_task = spawn_demo_refresh_task(Arc::clone(&demo));
 
         run_server(listener, AppState::new(Source::Demo(Arc::clone(&demo)))).await;
@@ -1317,15 +1425,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let data_dir = args
-        .data_dir
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
-    let mut config = RdoNodeConfig::new(args.label, data_dir);
-    config.hub_addr = args.hub;
-    config.peers = args.peers;
+    let (listen, config) = resolve_single_config(&args).map_err(std::io::Error::other)?;
+    let backbone_desc = config.hub_addr.as_deref().unwrap_or("none").to_owned();
+    let refresh_desc = config
+        .refresh_interval
+        .map_or_else(|| String::from("off"), |d| format!("{}s", d.as_secs()));
+    let fetch_on_announce = config.fetch_on_announce;
+    let peer_count = config.peers.len();
 
+    let listener = TcpListener::bind(&listen).await?;
     let node = Arc::new(RdoNode::start(config).await?);
-    run_server(listener, AppState::new(Source::Single(node))).await;
+    println!(
+        "r3akt-rdo-sidecar started: label=\"{}\" twin_id={} public_key={} listen=http://{listen} backbone={backbone_desc} refresh={refresh_desc} fetch_on_announce={fetch_on_announce} peers={peer_count}",
+        node.label(),
+        twin_iri(&node.twin_id()),
+        node.public_key_hex()
+    );
+
+    run_server(listener, AppState::new(Source::Single(Arc::clone(&node)))).await;
+
+    if let Ok(node) = Arc::try_unwrap(node) {
+        node.stop().await;
+    }
     Ok(())
 }
 
@@ -1781,5 +1902,102 @@ mod tests {
         if let Ok(n) = Arc::try_unwrap(node) {
             n.stop().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_endpoint_returns_twin_id_label_and_public_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            RdoNode::start(RdoNodeConfig::new("Forestry Dept", dir.path()))
+                .await
+                .expect("start node"),
+        );
+        let expected_twin_id = twin_iri(&node.twin_id());
+        let expected_pub = node.public_key_hex();
+        let state = AppState::new(Source::Single(Arc::clone(&node)));
+
+        let resp = send_http_request(Arc::clone(&state), "GET", "/v1/rdo/identity", "").await;
+        let (status, body) = split_status_and_body(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let json: serde_json::Value = serde_json::from_str(body).expect("identity json");
+        assert_eq!(json["twin_id"], expected_twin_id);
+        assert_eq!(json["label"], "Forestry Dept");
+        assert_eq!(json["public_key"], expected_pub);
+        assert_eq!(expected_pub.len(), 128);
+
+        let post_resp = send_http_request(Arc::clone(&state), "POST", "/v1/rdo/identity", "").await;
+        assert_eq!(
+            split_status_and_body(&post_resp).0,
+            "HTTP/1.1 405 Method Not Allowed"
+        );
+
+        drop(state);
+        if let Ok(n) = Arc::try_unwrap(node) {
+            n.stop().await;
+        }
+    }
+
+    #[test]
+    fn config_flag_and_show_public_key_persist_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("forestry.json");
+        let data_dir = dir.path().join("data");
+        let peer_hex = hex::encode([0xCD; 64]);
+        let cfg_json = serde_json::json!({
+            "name": "Forestry Dept",
+            "data_dir": data_dir,
+            "listen": "127.0.0.1:8091",
+            "backbone": "127.0.0.1:4242",
+            "refresh_interval_secs": 15,
+            "fetch_on_announce": true,
+            "peers": [{ "name": "SAR", "public_key": peer_hex }]
+        })
+        .to_string();
+        std::fs::write(&cfg_path, cfg_json).expect("write config");
+
+        let args = parse_args_from([
+            String::from("--config"),
+            cfg_path.display().to_string(),
+            String::from("--show-public-key"),
+        ])
+        .expect("parse args");
+        let key_1 = load_or_create_public_key_hex(&args).expect("first show-public-key");
+        let key_2 = load_or_create_public_key_hex(&args).expect("second show-public-key");
+        assert_eq!(key_1.len(), 128);
+        assert_eq!(key_1, key_2);
+
+        let override_args = parse_args_from([
+            String::from("--config"),
+            cfg_path.display().to_string(),
+            String::from("--listen"),
+            String::from("127.0.0.1:9091"),
+            String::from("--refresh-interval-secs"),
+            String::from("0"),
+            String::from("--no-fetch-on-announce"),
+        ])
+        .expect("parse override args");
+        let (listen, node_cfg) = resolve_single_config(&override_args).expect("resolve config");
+        assert_eq!(listen, "127.0.0.1:9091");
+        assert_eq!(node_cfg.label, "Forestry Dept");
+        assert!(node_cfg.refresh_interval.is_none());
+        assert!(!node_cfg.fetch_on_announce);
+
+        let bad_listen = parse_args_from([
+            String::from("--config"),
+            cfg_path.display().to_string(),
+            String::from("--listen"),
+            String::from("0.0.0.0:8091"),
+        ])
+        .expect("parse bad listen args");
+        assert!(resolve_single_config(&bad_listen).is_err());
+
+        assert!(
+            parse_args_from([
+                String::from("--demo"),
+                String::from(DEMO_NAME),
+                String::from("--show-public-key"),
+            ])
+            .is_err()
+        );
     }
 }
