@@ -1,0 +1,11 @@
+[reticulum]
+enable_transport = true
+share_instance = false
+
+[[interfaces]]
+type = "tcp_server"
+enabled = true
+name = "rdo-backbone"
+host = "127.0.0.1"
+port = 4242
+recursive_prs = true
