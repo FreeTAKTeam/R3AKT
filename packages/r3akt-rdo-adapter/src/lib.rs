@@ -25,7 +25,7 @@ pub use codec::{
     owned_by_relationship, parse_object_iri, parse_twin_iri, twin_iri,
 };
 pub use config::{
-    DEFAULT_LISTEN, DEFAULT_REFRESH_INTERVAL_SECS, PeerConfig, TwinConfig,
+    DEFAULT_LISTEN, DEFAULT_PASSPHRASE_ENV, DEFAULT_REFRESH_INTERVAL_SECS, PeerConfig, TwinConfig,
     parse_public_identity_hex, validate_loopback_listen,
 };
 pub use error::{AdapterError, Result};

@@ -27,6 +27,7 @@ use rdo_core::{
 };
 use rns_transport::hash::AddressHash;
 use rns_transport::identity::PrivateIdentity;
+use rns_transport::iface::InterfaceSharedConfig;
 use rns_transport::iface::tcp_client::{TcpClient, TcpRuntimeStatusHandle};
 use rns_transport::transport::{
     LazyDestinationConfig, LazyDestinationStats, Transport, TransportConfig,
@@ -89,7 +90,7 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Configuration for starting an [`RdoNode`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RdoNodeConfig {
     /// Human-readable label for this Twin (persisted on first initialization).
     pub label: String,
@@ -97,6 +98,10 @@ pub struct RdoNodeConfig {
     pub data_dir: PathBuf,
     /// Optional TCP relay hub address (e.g., `"127.0.0.1:4242"`).
     pub hub_addr: Option<String>,
+    /// Optional Reticulum IFAC network name applied to the backbone TCP client interface.
+    pub network_name: Option<String>,
+    /// Optional Reticulum IFAC network passphrase applied to the backbone TCP client interface.
+    pub network_passphrase: Option<String>,
     /// Closed-Fabric peer Twin public identities permitted to read, lookup, and offer.
     pub peers: Vec<PublicIdentity>,
     /// Optional human-readable labels for peer Twin public identities (persisted in `keys.db`).
@@ -113,6 +118,28 @@ pub struct RdoNodeConfig {
     pub refresh_interval: Option<Duration>,
 }
 
+impl std::fmt::Debug for RdoNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdoNodeConfig")
+            .field("label", &self.label)
+            .field("data_dir", &self.data_dir)
+            .field("hub_addr", &self.hub_addr)
+            .field("network_name", &self.network_name)
+            .field(
+                "network_passphrase",
+                &self.network_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("peers", &self.peers)
+            .field("peer_labels", &self.peer_labels)
+            .field("timeout", &self.timeout)
+            .field("active_cap", &self.active_cap)
+            .field("history_window", &self.history_window)
+            .field("fetch_on_announce", &self.fetch_on_announce)
+            .field("refresh_interval", &self.refresh_interval)
+            .finish()
+    }
+}
+
 impl RdoNodeConfig {
     /// Creates a node configuration with default timeouts, lazy residency bounds, and no initial peers.
     #[must_use]
@@ -121,6 +148,8 @@ impl RdoNodeConfig {
             label: label.into(),
             data_dir: data_dir.into(),
             hub_addr: None,
+            network_name: None,
+            network_passphrase: None,
             peers: Vec::new(),
             peer_labels: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
@@ -129,6 +158,12 @@ impl RdoNodeConfig {
             fetch_on_announce: true,
             refresh_interval: None,
         }
+    }
+
+    /// Returns `true` when IFAC network access control credentials are configured.
+    #[must_use]
+    pub const fn has_ifac(&self) -> bool {
+        self.network_name.is_some() || self.network_passphrase.is_some()
     }
 }
 
@@ -580,7 +615,7 @@ impl RdoNode {
     /// # Errors
     ///
     /// Returns an error if `SQLite` databases cannot be opened.
-    pub async fn start(config: RdoNodeConfig) -> Result<Self> {
+    pub async fn start(mut config: RdoNodeConfig) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
         let keys_path = config.data_dir.join("keys.db");
         let rdo_path = config.data_dir.join("rdo.db");
@@ -600,7 +635,7 @@ impl RdoNode {
         let changelog = Arc::new(ChangeLog::open(&changelog_path, twin_id, &label)?);
 
         let policy = Arc::new(
-            ClosedFabricPolicy::new(twin_public, config.peers)
+            ClosedFabricPolicy::new(twin_public, std::mem::take(&mut config.peers))
                 .with_rejection_log(changelog.clone(), store.clone()),
         );
         // Client-only: transport forwarding is always disabled (never hosts a relay).
@@ -621,7 +656,7 @@ impl RdoNode {
         );
 
         let backbone_monitor = if let Some(hub) = &config.hub_addr {
-            Some(spawn_backbone_client(&transport, hub).await)
+            Some(spawn_backbone_client(&transport, hub, &config).await?)
         } else {
             None
         };
@@ -1955,16 +1990,45 @@ fn open_local_owner(
 async fn spawn_backbone_client(
     transport: &Arc<Transport>,
     hub: &str,
-) -> (TcpRuntimeStatusHandle, mpsc::Receiver<AddressHash>) {
+    config: &RdoNodeConfig,
+) -> Result<(TcpRuntimeStatusHandle, mpsc::Receiver<AddressHash>)> {
+    let network_name = config.network_name.as_deref();
+    let network_passphrase = config.network_passphrase.as_deref();
+    if let Some(name) = network_name
+        && name.trim().is_empty()
+    {
+        return Err(AdapterError::Validation(
+            "network_name must not be empty when specified".into(),
+        ));
+    }
+    if let Some(passphrase) = network_passphrase
+        && passphrase.trim().is_empty()
+    {
+        return Err(AdapterError::Validation(
+            "network_passphrase must not be empty when specified".into(),
+        ));
+    }
+
     let (reconnect_tx, reconnect_rx) = mpsc::channel(RECONNECT_CHANNEL_CAPACITY);
     let client = TcpClient::new(hub.to_owned()).with_reconnect_events(reconnect_tx);
     let status_handle = client.runtime_status_handle();
-    transport
-        .iface_manager()
-        .lock()
-        .await
-        .spawn(client, TcpClient::spawn);
-    (status_handle, reconnect_rx)
+    let manager_handle = transport.iface_manager();
+    let mut manager = manager_handle.lock().await;
+    let iface_addr = manager.spawn(client, TcpClient::spawn);
+    if network_name.is_some() || network_passphrase.is_some() {
+        let shared_config = InterfaceSharedConfig {
+            network_name: network_name.map(str::to_owned),
+            passphrase: network_passphrase.map(str::to_owned),
+            ..InterfaceSharedConfig::default()
+        };
+        if !manager.set_shared_config(iface_addr, shared_config) {
+            manager.stop_interface(iface_addr);
+            return Err(AdapterError::Validation(
+                "failed to apply IFAC configuration to backbone interface".into(),
+            ));
+        }
+    }
+    Ok((status_handle, reconnect_rx))
 }
 
 fn spawn_node_services(

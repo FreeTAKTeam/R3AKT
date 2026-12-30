@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use r3akt_rdo_adapter::{
-    AdapterError, AssetStatus, DEFAULT_LISTEN, DEFAULT_REFRESH_INTERVAL_SECS, EntityUpdate,
-    KeyStore, RdoNode, RdoNodeConfig, TYPE_ASSET, TYPE_ASSIGNED_ASSET, TYPE_MISSION,
-    TYPE_ORGANIZATION, TwinConfig, object_iri, parse_object_iri, parse_public_identity_hex,
-    twin_iri, validate_loopback_listen,
+    AdapterError, AssetStatus, DEFAULT_LISTEN, DEFAULT_PASSPHRASE_ENV,
+    DEFAULT_REFRESH_INTERVAL_SECS, EntityUpdate, KeyStore, RdoNode, RdoNodeConfig, TYPE_ASSET,
+    TYPE_ASSIGNED_ASSET, TYPE_MISSION, TYPE_ORGANIZATION, TwinConfig, object_iri, parse_object_iri,
+    parse_public_identity_hex, twin_iri, validate_loopback_listen,
 };
 use rdo_core::{Destination, OpResult, PublicIdentity, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +26,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     label: Option<String>,
     hub: Option<String>,
+    network_name: Option<String>,
+    network_passphrase_env: Option<String>,
     peers: Vec<PublicIdentity>,
     refresh_interval_secs: Option<u64>,
     no_fetch_on_announce: bool,
@@ -59,6 +61,8 @@ where
     let mut data_dir: Option<PathBuf> = None;
     let mut label: Option<String> = None;
     let mut hub: Option<String> = None;
+    let mut network_name: Option<String> = None;
+    let mut network_passphrase_env: Option<String> = None;
     let mut peers = Vec::new();
     let mut refresh_interval_secs: Option<u64> = None;
     let mut no_fetch_on_announce = false;
@@ -80,6 +84,15 @@ where
             }
             "--label" => label = Some(iter.next().ok_or("missing value for --label")?),
             "--hub" => hub = Some(iter.next().ok_or("missing value for --hub")?),
+            "--network-name" => {
+                network_name = Some(iter.next().ok_or("missing value for --network-name")?);
+            }
+            "--network-passphrase-env" => {
+                network_passphrase_env = Some(
+                    iter.next()
+                        .ok_or("missing value for --network-passphrase-env")?,
+                );
+            }
             "--refresh-interval-secs" => {
                 let raw = iter
                     .next()
@@ -107,18 +120,53 @@ where
         data_dir,
         label,
         hub,
+        network_name,
+        network_passphrase_env,
         peers,
         refresh_interval_secs,
         no_fetch_on_announce,
     })
 }
 
+fn read_non_empty_env<F>(var_name: &str, get_env: &F) -> Result<String, String>
+where
+    F: Fn(&str) -> Result<String, std::env::VarError>,
+{
+    let var_name = var_name.trim();
+    if var_name.is_empty() {
+        return Err(String::from("--network-passphrase-env must not be empty"));
+    }
+    let val = get_env(var_name).map_err(|_| {
+        format!("environment variable '{var_name}' for IFAC passphrase is not set or invalid UTF-8")
+    })?;
+    if val.trim().is_empty() {
+        return Err(format!(
+            "environment variable '{var_name}' for IFAC passphrase must not be empty"
+        ));
+    }
+    Ok(val)
+}
+
 fn resolve_single_config(args: &Args) -> Result<(String, RdoNodeConfig), String> {
+    resolve_single_config_with(args, |name| std::env::var(name))
+}
+
+fn resolve_single_config_with<F>(args: &Args, get_env: F) -> Result<(String, RdoNodeConfig), String>
+where
+    F: Fn(&str) -> Result<String, std::env::VarError>,
+{
     let (mut listen, mut config) = if let Some(path) = &args.config_path {
-        let file_cfg =
+        let mut file_cfg =
             TwinConfig::from_file(path).map_err(|err| format!("failed to load config: {err}"))?;
+        if let Some(override_env) = &args.network_passphrase_env {
+            file_cfg.network_passphrase = None;
+            file_cfg.network_passphrase_env = Some(override_env.clone());
+        }
+        if let Some(override_name) = &args.network_name {
+            file_cfg.network_name = Some(override_name.clone());
+        }
         let node_cfg = file_cfg
-            .to_node_config()
+            .to_node_config_with_env(&get_env)
             .map_err(|err| format!("invalid config: {err}"))?;
         (file_cfg.listen, node_cfg)
     } else {
@@ -132,8 +180,36 @@ fn resolve_single_config(args: &Args) -> Result<(String, RdoNodeConfig), String>
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
         let mut node_cfg = RdoNodeConfig::new(label, data_dir);
         node_cfg.refresh_interval = Some(Duration::from_secs(DEFAULT_REFRESH_INTERVAL_SECS));
+        if let Some(override_name) = &args.network_name {
+            if override_name.trim().is_empty() {
+                return Err(String::from("--network-name must not be empty"));
+            }
+            node_cfg.network_name = Some(override_name.clone());
+        }
+        if let Some(env_var) = &args.network_passphrase_env {
+            node_cfg.network_passphrase = Some(read_non_empty_env(env_var, &get_env)?);
+        }
         (String::from(DEFAULT_LISTEN), node_cfg)
     };
+
+    if args.network_passphrase_env.is_none() && config.network_passphrase.is_none() {
+        match get_env(DEFAULT_PASSPHRASE_ENV) {
+            Ok(val) => {
+                if val.trim().is_empty() {
+                    return Err(format!(
+                        "environment variable '{DEFAULT_PASSPHRASE_ENV}' must not be empty when set"
+                    ));
+                }
+                config.network_passphrase = Some(val);
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!(
+                    "environment variable '{DEFAULT_PASSPHRASE_ENV}' must be valid UTF-8"
+                ));
+            }
+        }
+    }
 
     if let Some(override_listen) = &args.listen {
         listen.clone_from(override_listen);
@@ -162,10 +238,22 @@ fn resolve_single_config(args: &Args) -> Result<(String, RdoNodeConfig), String>
 }
 
 fn load_or_create_public_key_hex(args: &Args) -> Result<String, String> {
-    let (_listen, config) = resolve_single_config(args)?;
-    std::fs::create_dir_all(&config.data_dir)
+    let (mut label, mut data_dir) = if let Some(path) = &args.config_path {
+        let file_cfg =
+            TwinConfig::from_file(path).map_err(|err| format!("failed to load config: {err}"))?;
+        (file_cfg.name.trim().to_owned(), file_cfg.data_dir)
+    } else {
+        (String::from("r3akt-node"), PathBuf::from(DEFAULT_DATA_DIR))
+    };
+    if let Some(override_dir) = &args.data_dir {
+        data_dir.clone_from(override_dir);
+    }
+    if let Some(override_label) = &args.label {
+        label.clone_from(override_label);
+    }
+    std::fs::create_dir_all(&data_dir)
         .map_err(|err| format!("failed to create data dir: {err}"))?;
-    let keys = KeyStore::open_or_create(config.data_dir.join("keys.db"), &config.label)
+    let keys = KeyStore::open_or_create(data_dir.join("keys.db"), &label)
         .map_err(|err| format!("failed to open key store: {err}"))?;
     Ok(keys.twin_public_key_hex())
 }
@@ -970,6 +1058,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (listen, config) = resolve_single_config(&args).map_err(std::io::Error::other)?;
     let backbone_desc = config.hub_addr.as_deref().unwrap_or("none").to_owned();
+    let ifac_desc = if config.has_ifac() {
+        "enabled"
+    } else {
+        "disabled"
+    };
     let refresh_desc = config
         .refresh_interval
         .map_or_else(|| String::from("off"), |d| format!("{}s", d.as_secs()));
@@ -979,7 +1072,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&listen).await?;
     let node = Arc::new(RdoNode::start(config).await?);
     println!(
-        "r3akt-rdo-sidecar started: label=\"{}\" twin_id={} public_key={} listen=http://{listen} backbone={backbone_desc} refresh={refresh_desc} fetch_on_announce={fetch_on_announce} peers={peer_count}",
+        "r3akt-rdo-sidecar started: label=\"{}\" twin_id={} public_key={} listen=http://{listen} backbone={backbone_desc} ifac={ifac_desc} refresh={refresh_desc} fetch_on_announce={fetch_on_announce} peers={peer_count}",
         node.label(),
         twin_iri(&node.twin_id()),
         node.public_key_hex()
@@ -1586,6 +1679,98 @@ mod tests {
         ])
         .expect("parse bad listen args");
         assert!(resolve_single_config(&bad_listen).is_err());
+    }
+
+    #[test]
+    fn ifac_cli_flags_and_default_env_resolve_without_requiring_secret_for_show_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("sar.json");
+        let data_dir = dir.path().join("data");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "name": "Mountain SAR",
+                "data_dir": data_dir,
+                "backbone": "127.0.0.1:4242",
+                "network_name": "rdo-phase1",
+                "network_passphrase_env": "UNSET_SAR_PASS"
+            })
+            .to_string(),
+        )
+        .expect("write config");
+
+        // --show-public-key must succeed even before the passphrase env var is exported.
+        let show_args = parse_args_from([
+            String::from("--config"),
+            cfg_path.display().to_string(),
+            String::from("--show-public-key"),
+        ])
+        .expect("parse show args");
+        assert_eq!(
+            load_or_create_public_key_hex(&show_args)
+                .expect("show-public-key")
+                .len(),
+            128
+        );
+
+        // CLI --network-name and --network-passphrase-env override config file values.
+        let cli_args = parse_args_from([
+            String::from("--config"),
+            cfg_path.display().to_string(),
+            String::from("--network-name"),
+            String::from("override-net"),
+            String::from("--network-passphrase-env"),
+            String::from("CUSTOM_PASS"),
+        ])
+        .expect("parse cli args");
+        let (_, node_cfg) = resolve_single_config_with(&cli_args, |k| {
+            if k == "CUSTOM_PASS" {
+                Ok(String::from("secret-from-custom"))
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .expect("resolve override");
+        assert_eq!(node_cfg.network_name.as_deref(), Some("override-net"));
+        assert_eq!(
+            node_cfg.network_passphrase.as_deref(),
+            Some("secret-from-custom")
+        );
+        assert!(!format!("{node_cfg:?}").contains("secret-from-custom"));
+
+        // Default RDO_NETWORK_PASSPHRASE env var applies when config omits passphrase.
+        let plain_args = parse_args_from([
+            String::from("--label"),
+            String::from("CLI Twin"),
+            String::from("--data-dir"),
+            data_dir.display().to_string(),
+        ])
+        .expect("parse plain args");
+        let (_, default_cfg) = resolve_single_config_with(&plain_args, |k| {
+            if k == DEFAULT_PASSPHRASE_ENV {
+                Ok(String::from("secret-from-default"))
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .expect("resolve default env");
+        assert_eq!(
+            default_cfg.network_passphrase.as_deref(),
+            Some("secret-from-default")
+        );
+        assert!(!format!("{default_cfg:?}").contains("secret-from-default"));
+
+        // Blank RDO_NETWORK_PASSPHRASE must fail rather than silently running plaintext.
+        assert!(
+            resolve_single_config_with(&plain_args, |k| {
+                if k == DEFAULT_PASSPHRASE_ENV {
+                    Ok(String::from("   "))
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                }
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

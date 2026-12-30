@@ -9,3 +9,7 @@ name = "rdo-backbone"
 host = "127.0.0.1"
 port = 4242
 recursive_prs = true
+# Optional shared network access control (IFAC) for multi-machine LAN deployments:
+# network_name = "rdo-phase1"
+# passphrase = "replace-with-strong-shared-secret"
+# ifac_size = 128 # bits (optional; TCP defaults to 128 bits / 16 bytes)
