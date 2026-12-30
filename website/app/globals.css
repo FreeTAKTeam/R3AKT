@@ -390,6 +390,7 @@ html[data-motion=paused] .hero-copy > * { animation: none !important; opacity: 1
 .fabric-panel { border: 1px solid var(--cui-border); background: linear-gradient(135deg,#0b293b,#071724); }
 .fabric-panel .rust-capabilities { border: 0; }
 .fabric-compatibility a { display: inline-block; margin-top: 18px; }
+.fabric-rdo + .fabric-code { margin-top: 18px; }
 .fabric-downloads { list-style: none; margin: 0; padding: 0; border: 1px solid var(--cui-line); }
 .fabric-downloads li { display: grid; grid-template-columns: 220px minmax(0,1fr); gap: 10px 24px; padding: 18px 22px; background: #091c2b; }
 .fabric-downloads li + li { border-top: 1px solid var(--cui-line); }
