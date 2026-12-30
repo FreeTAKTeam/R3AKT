@@ -161,13 +161,29 @@ def terminate_process(proc: subprocess.Popen[Any], label: str) -> None:
         proc.wait(timeout=5.0)
 
 
-def write_backbone_config(path: Path, host: str, port: int) -> None:
+def write_backbone_config(
+    path: Path,
+    host: str,
+    port: int,
+    *,
+    network_name: str | None = None,
+    passphrase: str | None = None,
+) -> None:
     template = BACKBONE_TEMPLATE.read_text(encoding="utf-8")
-    updated = template.replace('host = "127.0.0.1"', f'host = "{host}"')
+    updated = template.replace('host = "127.0.0.1"', f"host = {json.dumps(host)}")
     updated = updated.replace("port = 4242", f"port = {port}")
-    if f'host = "{host}"' not in updated or f"port = {port}" not in updated:
+    if f"host = {json.dumps(host)}" not in updated or f"port = {port}" not in updated:
         raise RuntimeError(f"failed to substitute host/port in {BACKBONE_TEMPLATE}")
-    path.write_text(updated, encoding="utf-8")
+    if network_name is not None:
+        updated += f"\nnetwork_name = {json.dumps(network_name)}\n"
+    if passphrase is not None:
+        updated += f"passphrase = {json.dumps(passphrase)}\n"
+    if passphrase is not None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated)
+    else:
+        path.write_text(updated, encoding="utf-8")
 
 
 def write_twin_config(
@@ -179,8 +195,10 @@ def write_twin_config(
     backbone: str,
     refresh_interval_secs: int,
     peers: list[dict[str, str]],
+    network_name: str | None = None,
+    passphrase_env: str | None = None,
 ) -> None:
-    cfg = {
+    cfg: dict[str, Any] = {
         "name": name,
         "data_dir": str(data_dir),
         "listen": listen,
@@ -189,6 +207,10 @@ def write_twin_config(
         "fetch_on_announce": True,
         "peers": peers,
     }
+    if network_name is not None:
+        cfg["network_name"] = network_name
+    if passphrase_env is not None:
+        cfg["network_passphrase_env"] = passphrase_env
     path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
 
@@ -236,6 +258,14 @@ def main() -> int:
     )
     parser.add_argument("--backbone-host", default="127.0.0.1", help="Backbone bind/connect host (default: 127.0.0.1)")
     parser.add_argument("--backbone-port", type=int, default=4242, help="Backbone TCP port (default: 4242)")
+    parser.add_argument(
+        "--network-name",
+        help="Optional Reticulum IFAC network name shared by backbone and twins",
+    )
+    parser.add_argument(
+        "--passphrase-env",
+        help="Optional environment variable name holding the shared IFAC passphrase",
+    )
     parser.add_argument("--forestry-listen", default="127.0.0.1:18491", help="Forestry local API listen address")
     parser.add_argument("--sar-listen", default="127.0.0.1:18492", help="Search & Rescue local API listen address")
     parser.add_argument("--ic-listen", default="127.0.0.1:18490", help="Incident Command local API listen address")
@@ -247,6 +277,22 @@ def main() -> int:
         help="Keep reticulumd and the three twins running after scripts finish (until Ctrl-C)",
     )
     args = parser.parse_args()
+
+    network_name: str | None = args.network_name
+    if network_name is not None and not network_name.strip():
+        raise RuntimeError("--network-name must not be empty")
+    passphrase_env: str | None = args.passphrase_env
+    passphrase_value: str | None = None
+    if passphrase_env is not None:
+        passphrase_env = passphrase_env.strip()
+        if not passphrase_env:
+            raise RuntimeError("--passphrase-env must not be empty")
+        passphrase_value = os.environ.get(passphrase_env)
+        if passphrase_value is None or not passphrase_value.strip():
+            raise RuntimeError(
+                f"environment variable '{passphrase_env}' specified by --passphrase-env is not set or empty"
+            )
+    ifac_enabled = network_name is not None or passphrase_value is not None
 
     reticulumd_bin = find_reticulumd(args.reticulumd)
     sidecar_bin = find_sidecar(args.sidecar)
@@ -298,6 +344,8 @@ def main() -> int:
             backbone=backbone_addr,
             refresh_interval_secs=args.refresh_interval_secs,
             peers=[],
+            network_name=network_name,
+            passphrase_env=passphrase_env,
         )
         out = subprocess.check_output(
             [str(sidecar_bin), "--config", str(twin["config_path"]), "--show-public-key"],
@@ -321,13 +369,21 @@ def main() -> int:
             backbone=backbone_addr,
             refresh_interval_secs=args.refresh_interval_secs,
             peers=peers,
+            network_name=network_name,
+            passphrase_env=passphrase_env,
         )
 
     daemon_dir = work_dir / "reticulumd"
     daemon_dir.mkdir(parents=True, exist_ok=True)
     backbone_cfg = daemon_dir / "backbone.toml"
     backbone_log = daemon_dir / "reticulumd.log"
-    write_backbone_config(backbone_cfg, args.backbone_host, args.backbone_port)
+    write_backbone_config(
+        backbone_cfg,
+        args.backbone_host,
+        args.backbone_port,
+        network_name=network_name,
+        passphrase=passphrase_value,
+    )
 
     daemons: list[tuple[str, subprocess.Popen[Any]]] = []
     scripts: list[tuple[str, subprocess.Popen[Any]]] = []
@@ -387,8 +443,12 @@ def main() -> int:
             wait_for_sidecar(client, twin["proc"], twin["log_path"], args.timeout)
 
         # Print connection details for watching / Studio.
+        ifac_label = "enabled" if ifac_enabled else "disabled"
         print("\n=== Three-twin network ready ===", flush=True)
-        print(f"  Backbone:  {backbone_addr} (refresh_interval_secs={args.refresh_interval_secs})", flush=True)
+        print(
+            f"  Backbone:  {backbone_addr} (ifac={ifac_label}, refresh_interval_secs={args.refresh_interval_secs})",
+            flush=True,
+        )
         for twin in twins:
             print(
                 f"  {twin['name']:<20} api=http://{twin['listen']}  "

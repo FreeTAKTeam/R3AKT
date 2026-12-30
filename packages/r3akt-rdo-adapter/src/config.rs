@@ -51,8 +51,11 @@ impl PeerConfig {
     }
 }
 
+/// Default environment variable consulted for the backbone IFAC passphrase.
+pub const DEFAULT_PASSPHRASE_ENV: &str = "RDO_NETWORK_PASSPHRASE";
+
 /// JSON configuration file for one independent RDO twin node.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TwinConfig {
     /// Human-readable twin name (persisted on first initialization of `keys.db`).
@@ -65,6 +68,17 @@ pub struct TwinConfig {
     /// Optional Fabric backbone TCP address (e.g. `127.0.0.1:4242`).
     #[serde(default)]
     pub backbone: Option<String>,
+    /// Optional Reticulum IFAC network name matching the backbone interface.
+    #[serde(default)]
+    pub network_name: Option<String>,
+    /// Optional Reticulum IFAC passphrase matching the backbone interface.
+    ///
+    /// Prefer [`Self::network_passphrase_env`] to avoid storing secrets on disk.
+    #[serde(default)]
+    pub network_passphrase: Option<String>,
+    /// Optional environment variable name holding the Reticulum IFAC passphrase.
+    #[serde(default)]
+    pub network_passphrase_env: Option<String>,
     /// Periodic foreign-object check interval in seconds. `0` disables periodic refresh.
     #[serde(default = "default_refresh_interval_secs")]
     pub refresh_interval_secs: Option<u64>,
@@ -74,6 +88,26 @@ pub struct TwinConfig {
     /// Trusted closed-Fabric peer twins.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
+}
+
+impl std::fmt::Debug for TwinConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwinConfig")
+            .field("name", &self.name)
+            .field("data_dir", &self.data_dir)
+            .field("listen", &self.listen)
+            .field("backbone", &self.backbone)
+            .field("network_name", &self.network_name)
+            .field(
+                "network_passphrase",
+                &self.network_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("network_passphrase_env", &self.network_passphrase_env)
+            .field("refresh_interval_secs", &self.refresh_interval_secs)
+            .field("fetch_on_announce", &self.fetch_on_announce)
+            .field("peers", &self.peers)
+            .finish()
+    }
 }
 
 impl TwinConfig {
@@ -136,6 +170,32 @@ impl TwinConfig {
                 "config 'backbone' must not be blank when specified".into(),
             ));
         }
+        if let Some(network_name) = &self.network_name
+            && network_name.trim().is_empty()
+        {
+            return Err(AdapterError::Validation(
+                "config 'network_name' must not be empty when specified".into(),
+            ));
+        }
+        if let Some(passphrase) = &self.network_passphrase
+            && passphrase.trim().is_empty()
+        {
+            return Err(AdapterError::Validation(
+                "config 'network_passphrase' must not be empty when specified".into(),
+            ));
+        }
+        if let Some(env_var) = &self.network_passphrase_env
+            && env_var.trim().is_empty()
+        {
+            return Err(AdapterError::Validation(
+                "config 'network_passphrase_env' must not be empty when specified".into(),
+            ));
+        }
+        if self.network_passphrase.is_some() && self.network_passphrase_env.is_some() {
+            return Err(AdapterError::Validation(
+                "specify at most one of 'network_passphrase' or 'network_passphrase_env'".into(),
+            ));
+        }
         for (idx, peer) in self.peers.iter().enumerate() {
             if let Some(name) = &peer.name
                 && name.trim().is_empty()
@@ -163,8 +223,23 @@ impl TwinConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError::Validation`] if validation fails.
+    /// Returns [`AdapterError::Validation`] if validation fails or if
+    /// `network_passphrase_env` names an unset or blank environment variable.
     pub fn to_node_config(&self) -> Result<RdoNodeConfig> {
+        self.to_node_config_with_env(|name| std::env::var(name))
+    }
+
+    /// Converts this file configuration into an [`RdoNodeConfig`] using the supplied
+    /// environment variable lookup function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Validation`] if validation fails or if
+    /// `network_passphrase_env` resolves to a missing or blank value.
+    pub fn to_node_config_with_env<F>(&self, get_env: F) -> Result<RdoNodeConfig>
+    where
+        F: Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    {
         self.validate()?;
         let mut peers = Vec::with_capacity(self.peers.len());
         let mut peer_labels = Vec::new();
@@ -175,8 +250,26 @@ impl TwinConfig {
                 peer_labels.push((id, name.trim().to_owned()));
             }
         }
+        let network_passphrase = if let Some(env_var) = &self.network_passphrase_env {
+            let env_var = env_var.trim();
+            let val = get_env(env_var).map_err(|_| {
+                AdapterError::Validation(format!(
+                    "environment variable '{env_var}' for 'network_passphrase_env' is not set or invalid UTF-8"
+                ))
+            })?;
+            if val.trim().is_empty() {
+                return Err(AdapterError::Validation(format!(
+                    "environment variable '{env_var}' for 'network_passphrase_env' must not be empty"
+                )));
+            }
+            Some(val)
+        } else {
+            self.network_passphrase.clone()
+        };
         let mut node_cfg = RdoNodeConfig::new(self.name.trim(), &self.data_dir);
         node_cfg.hub_addr = self.backbone.as_deref().map(|s| s.trim().to_owned());
+        node_cfg.network_name.clone_from(&self.network_name);
+        node_cfg.network_passphrase = network_passphrase;
         node_cfg.peers = peers;
         node_cfg.peer_labels = peer_labels;
         node_cfg.fetch_on_announce = self.fetch_on_announce;
@@ -362,6 +455,96 @@ mod tests {
             assert!(
                 validate_loopback_listen(bad).is_err(),
                 "expected address '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_ifac_credentials_and_redacts_passphrase_in_debug() {
+        let secret = "super-secret-ifac-passphrase-42";
+        let json = serde_json::json!({
+            "name": "Forestry Dept",
+            "data_dir": "/tmp/forestry",
+            "backbone": "127.0.0.1:4242",
+            "network_name": "rdo-phase1",
+            "network_passphrase": secret
+        })
+        .to_string();
+
+        let cfg = TwinConfig::from_json_str(&json).expect("valid config");
+        assert_eq!(cfg.network_name.as_deref(), Some("rdo-phase1"));
+        assert_eq!(cfg.network_passphrase.as_deref(), Some(secret));
+        let cfg_debug = format!("{cfg:?}");
+        assert!(
+            !cfg_debug.contains(secret),
+            "TwinConfig Debug must redact network_passphrase: {cfg_debug}"
+        );
+        assert!(cfg_debug.contains("[REDACTED]"));
+
+        let node_cfg = cfg.to_node_config().expect("node config");
+        assert!(node_cfg.has_ifac());
+        assert_eq!(node_cfg.network_name.as_deref(), Some("rdo-phase1"));
+        assert_eq!(node_cfg.network_passphrase.as_deref(), Some(secret));
+        let node_debug = format!("{node_cfg:?}");
+        assert!(
+            !node_debug.contains(secret),
+            "RdoNodeConfig Debug must redact network_passphrase: {node_debug}"
+        );
+        assert!(node_debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolves_ifac_passphrase_from_env_and_rejects_invalid_combinations() {
+        let secret = "env-ifac-secret-99";
+        let env_json = r#"{
+            "name": "SAR",
+            "data_dir": "/tmp/sar",
+            "backbone": "192.168.1.50:4242",
+            "network_name": "rdo-phase1",
+            "network_passphrase_env": "MY_RDO_PASS"
+        }"#;
+        let cfg = TwinConfig::from_json_str(env_json).expect("valid env config");
+        let node_cfg = cfg
+            .to_node_config_with_env(|k| {
+                if k == "MY_RDO_PASS" {
+                    Ok(String::from(secret))
+                } else {
+                    Err(std::env::VarError::NotPresent)
+                }
+            })
+            .expect("resolve passphrase from env");
+        assert_eq!(node_cfg.network_passphrase.as_deref(), Some(secret));
+        assert!(!format!("{node_cfg:?}").contains(secret));
+
+        // Missing env var must fail clearly without fabricating plaintext mode.
+        assert!(
+            cfg.to_node_config_with_env(|_| Err(std::env::VarError::NotPresent))
+                .is_err()
+        );
+        // Blank env var must fail clearly.
+        assert!(
+            cfg.to_node_config_with_env(|_| Ok(String::from("   ")))
+                .is_err()
+        );
+
+        // Both literal and env var specified at once must fail.
+        let both_json = r#"{
+            "name": "SAR",
+            "data_dir": "/tmp/sar",
+            "network_passphrase": "abc",
+            "network_passphrase_env": "MY_RDO_PASS"
+        }"#;
+        assert!(TwinConfig::from_json_str(both_json).is_err());
+
+        // Blank credentials must fail.
+        for bad in [
+            r#"{ "name": "A", "data_dir": "/tmp/a", "network_name": "   " }"#,
+            r#"{ "name": "A", "data_dir": "/tmp/a", "network_passphrase": "" }"#,
+            r#"{ "name": "A", "data_dir": "/tmp/a", "network_passphrase_env": " " }"#,
+        ] {
+            assert!(
+                TwinConfig::from_json_str(bad).is_err(),
+                "expected invalid IFAC config to be rejected: {bad}"
             );
         }
     }
