@@ -438,6 +438,33 @@ impl RdoNode {
         Ok((rel_dest, deliveries))
     }
 
+    /// Returns `true` if `dest` is owned locally by this node's [`OwnerService`].
+    #[must_use]
+    pub fn is_owned_locally(&self, dest: &Destination) -> bool {
+        self.owners.owner(dest).is_some()
+    }
+
+    /// Returns `true` if `dest` is a locally owned relationship (including withdrawn ones).
+    #[must_use]
+    pub fn is_local_relationship(&self, dest: &Destination) -> bool {
+        let Some(owner) = self.owners.owner(dest) else {
+            return false;
+        };
+        let is_rel_head = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .head()
+            .relation()
+            .is_some();
+        is_rel_head
+            || self
+                .keys
+                .load_relationship_meta(dest)
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
     /// Delivers all queued outbox relationship offers.
     pub async fn deliver_outbox(&self) -> Vec<Delivery> {
         let mut outbox = self.outbox.lock().await;

@@ -29,6 +29,8 @@ const DEFAULT_DATA_DIR: &str = "./rdo-data";
 const DEMO_NAME: &str = "fire-in-the-woods";
 const DEMO_TIMEOUT: Duration = Duration::from_secs(30);
 const DEMO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 const WATER_TANKER_LABEL: &str = "Water Tanker #1";
 const THERMAL_DRONE_LABEL: &str = "Thermal Drone";
 const FIRE_MISSION_LABEL: &str = "Fire in the Woods";
@@ -161,11 +163,244 @@ fn find_tanker_state(node: &RdoNode, tanker: &Destination) -> (Option<String>, O
         })
 }
 
+#[derive(serde::Deserialize)]
+struct CreateRelationshipRequest {
+    type_iri: String,
+    source: String,
+    destination: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WithdrawRelationshipRequest {
+    iri: String,
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_content_length(headers: &str) -> Result<usize, (&'static str, String)> {
+    let mut content_length: Option<usize> = None;
+    for line in headers.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let parsed = value.trim().parse::<usize>().map_err(|_| {
+            (
+                "400 Bad Request",
+                json_error("invalid Content-Length header"),
+            )
+        })?;
+        if let Some(prev) = content_length
+            && prev != parsed
+        {
+            return Err((
+                "400 Bad Request",
+                json_error("conflicting Content-Length headers"),
+            ));
+        }
+        content_length = Some(parsed);
+    }
+    let len = content_length.unwrap_or(0);
+    if len > MAX_BODY_BYTES {
+        return Err((
+            "413 Payload Too Large",
+            json_error("request body too large"),
+        ));
+    }
+    Ok(len)
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<Option<HttpRequest>, (&'static str, String)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err((
+                "431 Request Header Fields Too Large",
+                json_error("request headers too large"),
+            ));
+        }
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| ("400 Bad Request", json_error(&format!("read error: {e}"))))?;
+        if read == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(("400 Bad Request", json_error("incomplete HTTP headers")));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    };
+
+    let headers_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+        (
+            "400 Bad Request",
+            json_error("HTTP headers must be valid UTF-8"),
+        )
+    })?;
+    let mut parts = headers_str
+        .lines()
+        .next()
+        .map(str::split_whitespace)
+        .into_iter()
+        .flatten();
+    let method = parts.next().unwrap_or("").to_owned();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path).to_owned();
+
+    let content_length = parse_content_length(headers_str)?;
+    let body_start = header_end + 4;
+    let total_needed = body_start + content_length;
+
+    while buf.len() < total_needed {
+        let remaining = total_needed - buf.len();
+        let to_read = remaining.min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|e| ("400 Bad Request", json_error(&format!("read error: {e}"))))?;
+        if read == 0 {
+            return Err(("400 Bad Request", json_error("incomplete request body")));
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+
+    let body = buf[body_start..total_needed].to_vec();
+    Ok(Some(HttpRequest { method, path, body }))
+}
+
 fn error_status(err: &AdapterError) -> &'static str {
     match err {
+        AdapterError::Validation(_) => "400 Bad Request",
+        AdapterError::UnknownObject(_) => "404 Not Found",
         AdapterError::Withdrawn(_) => "409 Conflict",
         _ => "500 Internal Server Error",
     }
+}
+
+async fn handle_create_relationship(node: &RdoNode, body: &[u8]) -> (&'static str, String) {
+    let req: CreateRelationshipRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json_error(&format!("invalid JSON body: {err}")),
+            );
+        }
+    };
+
+    if req.type_iri != TYPE_ASSIGNED_ASSET && !req.type_iri.ends_with("#AssignedAsset") {
+        return (
+            "400 Bad Request",
+            json_error(&format!(
+                "unsupported relationship type_iri: {}",
+                req.type_iri
+            )),
+        );
+    }
+
+    let source_dest = match parse_object_iri(&req.source) {
+        Ok(dest) => dest,
+        Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
+    };
+    let dest_dest = match parse_object_iri(&req.destination) {
+        Ok(dest) => dest,
+        Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
+    };
+
+    match node.assign_asset(source_dest, dest_dest).await {
+        Ok((rel_dest, deliveries)) => {
+            for delivery in &deliveries {
+                if let Some(err) = &delivery.error {
+                    eprintln!(
+                        "r3akt-rdo-sidecar: outbox delivery warning for {}: {err}",
+                        object_iri(&rel_dest)
+                    );
+                }
+            }
+            let response = serde_json::json!({
+                "iri": object_iri(&rel_dest),
+                "type_iri": TYPE_ASSIGNED_ASSET,
+                "source": object_iri(&source_dest),
+                "destination": object_iri(&dest_dest),
+            });
+            ("201 Created", response.to_string())
+        }
+        Err(err) => (error_status(&err), json_error(&err.to_string())),
+    }
+}
+
+async fn handle_withdraw_relationship(node: &RdoNode, body: &[u8]) -> (&'static str, String) {
+    let req: WithdrawRelationshipRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json_error(&format!("invalid JSON body: {err}")),
+            );
+        }
+    };
+
+    let rel_dest = match parse_object_iri(&req.iri) {
+        Ok(dest) => dest,
+        Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
+    };
+
+    if !node.is_owned_locally(&rel_dest) {
+        let is_known_foreign = node.record(&rel_dest).ok().flatten().is_some()
+            || node.discovered_objects().contains(&rel_dest);
+        if is_known_foreign {
+            return (
+                "403 Forbidden",
+                json_error("cannot withdraw a relationship owned by another Twin"),
+            );
+        }
+        return ("404 Not Found", json_error("unknown relationship"));
+    }
+
+    if !node.is_local_relationship(&rel_dest) {
+        return (
+            "400 Bad Request",
+            json_error("object is not a relationship"),
+        );
+    }
+
+    if let Err(err) = node.withdraw_object(rel_dest).await {
+        return (error_status(&err), json_error(&err.to_string()));
+    }
+
+    let deliveries = node.deliver_outbox().await;
+    for delivery in &deliveries {
+        if let Some(err) = &delivery.error {
+            eprintln!(
+                "r3akt-rdo-sidecar: outbox withdrawal delivery warning for {}: {err}",
+                object_iri(&rel_dest)
+            );
+        }
+    }
+
+    let response = serde_json::json!({
+        "iri": object_iri(&rel_dest),
+        "withdrawn": true,
+    });
+    ("200 OK", response.to_string())
 }
 
 async fn handle_demo_maintenance(demo: &DemoState) -> (&'static str, String) {
@@ -225,45 +460,65 @@ async fn handle_demo_withdraw(demo: &DemoState) -> (&'static str, String) {
     ("200 OK", body.to_string())
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
-    let mut buf = [0u8; 4096];
-    let Ok(read) = stream.read(&mut buf).await else {
-        return;
-    };
-    if read == 0 {
-        return;
-    }
-    let request = String::from_utf8_lossy(&buf[..read]);
-    let mut parts = request
-        .lines()
-        .next()
-        .map(str::split_whitespace)
-        .into_iter()
-        .flatten();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+async fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
 
-    let (status, body) = match (method, path, state.as_ref()) {
+async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
+    let request = match read_http_request(&mut stream).await {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err((status, body)) => {
+            write_response(&mut stream, status, &body).await;
+            return;
+        }
+    };
+
+    let (status, body) = match (
+        request.method.as_str(),
+        request.path.as_str(),
+        state.as_ref(),
+    ) {
         ("GET", "/healthz", _) => ("200 OK", String::from("{\"status\":\"ok\"}")),
         ("GET", "/v1/rdo/snapshot", AppState::Single(node)) => snapshot_response(node),
         ("GET", "/v1/rdo/snapshot", AppState::Demo(demo)) => snapshot_response(&demo.org3),
+        ("POST", "/v1/rdo/relationships", AppState::Single(node)) => {
+            handle_create_relationship(node, &request.body).await
+        }
+        ("POST", "/v1/rdo/relationships", AppState::Demo(demo)) => {
+            let _guard = demo.refresh_lock.lock().await;
+            handle_create_relationship(&demo.org3, &request.body).await
+        }
+        ("POST", "/v1/rdo/relationships/withdraw", AppState::Single(node)) => {
+            handle_withdraw_relationship(node, &request.body).await
+        }
+        ("POST", "/v1/rdo/relationships/withdraw", AppState::Demo(demo)) => {
+            let _guard = demo.refresh_lock.lock().await;
+            handle_withdraw_relationship(&demo.org3, &request.body).await
+        }
         ("POST", "/v1/demo/maintenance", AppState::Demo(demo)) => {
             handle_demo_maintenance(demo).await
         }
         ("POST", "/v1/demo/withdraw", AppState::Demo(demo)) => handle_demo_withdraw(demo).await,
-        (_, "/healthz" | "/v1/rdo/snapshot", _)
+        (
+            _,
+            "/healthz"
+            | "/v1/rdo/snapshot"
+            | "/v1/rdo/relationships"
+            | "/v1/rdo/relationships/withdraw",
+            _,
+        )
         | (_, "/v1/demo/maintenance" | "/v1/demo/withdraw", AppState::Demo(_)) => {
             ("405 Method Not Allowed", json_error("method not allowed"))
         }
         _ => ("404 Not Found", json_error("not found")),
     };
 
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
+    write_response(&mut stream, status, &body).await;
 }
 
 /// Starts a loopback TCP relay that searches for paths it does not know, matching
@@ -547,8 +802,9 @@ async fn start_demo(data_dir: Option<PathBuf>) -> Result<DemoState, Box<dyn std:
     verify_owner_statement(&org3, &tanker, org1.twin_id(), WATER_TANKER_LABEL)?;
     verify_owner_statement(&org3, &drone, org2.twin_id(), THERMAL_DRONE_LABEL)?;
 
+    // Pre-assign Water Tanker #1 only; leave Thermal Drone (and Pump Kit Alpha / 4x4 Ambulance)
+    // unassigned so operators can connect them interactively from Dafrion Studio.
     ensure_assignment(&org3, tanker, mission, WATER_TANKER_LABEL).await?;
-    ensure_assignment(&org3, drone, mission, THERMAL_DRONE_LABEL).await?;
 
     Ok(DemoState {
         org1,
@@ -571,8 +827,14 @@ fn print_demo_banner(listen: &str, demo: &DemoState) {
     println!("  org1-forestry     : {}", twin_iri(&demo.org1.twin_id()));
     println!("  org2-sar          : {}", twin_iri(&demo.org2.twin_id()));
     println!("  org3-incident-cmd : {}", twin_iri(&demo.org3.twin_id()));
-    println!("  Water Tanker #1   : {}", object_iri(&demo.tanker));
-    println!("  Thermal Drone     : {}", object_iri(&demo.drone));
+    println!(
+        "  Water Tanker #1   : {} (pre-assigned)",
+        object_iri(&demo.tanker)
+    );
+    println!(
+        "  Thermal Drone     : {} (unassigned; ready to assign from Studio)",
+        object_iri(&demo.drone)
+    );
     println!("  Fire in the Woods : {}", object_iri(&demo.mission));
     println!("------------------------------------------------------------");
     println!("  Snapshot URL      : {base_url}/v1/rdo/snapshot");
@@ -581,6 +843,8 @@ fn print_demo_banner(listen: &str, demo: &DemoState) {
     println!("  Control Endpoints :");
     println!("    GET  {base_url}/healthz");
     println!("    GET  {base_url}/v1/rdo/snapshot");
+    println!("    POST {base_url}/v1/rdo/relationships");
+    println!("    POST {base_url}/v1/rdo/relationships/withdraw");
     println!("    POST {base_url}/v1/demo/maintenance");
     println!("    POST {base_url}/v1/demo/withdraw");
     println!(
