@@ -20,7 +20,7 @@ pub use codec::{
 };
 pub use error::{AdapterError, Result};
 pub use keys::KeyStore;
-pub use node::{ClosedFabricPolicy, RdoNode, RdoNodeConfig};
+pub use node::{ClosedFabricPolicy, EntityUpdate, RdoNode, RdoNodeConfig};
 pub use snapshot::{
     ForeignTwinSnapshot, LocalTwinSnapshot, MultiTwinSnapshot, ObjectSnapshot, RelationshipSnapshot,
 };

@@ -277,6 +277,51 @@ impl KeyStore {
         Ok(Some(identity))
     }
 
+    /// Rows that this store has written since it opened.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_changes()
+    }
+
+    /// Whether an owned object is a relationship; `None` if this node has no key for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails.
+    pub fn object_is_relationship(&self, destination: &Destination) -> Result<Option<bool>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT is_relationship FROM rdo_object_keys WHERE destination = ?1",
+                params![&destination[..]],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Updates the stored human-readable label for a locally owned object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails.
+    pub fn update_object_label(&self, destination: &Destination, label: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE rdo_object_keys SET label = ?1 WHERE destination = ?2",
+            params![label, &destination[..]],
+        )?;
+        Ok(())
+    }
+
     /// Loads all persisted local object keypairs in creation order.
     ///
     /// # Errors
