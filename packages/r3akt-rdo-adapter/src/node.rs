@@ -421,6 +421,22 @@ impl RdoNode {
         self.publish_entity(body, &name).await
     }
 
+    /// Publishes an `OwnedBy` (`entity -> Organization`) relationship owned by this Twin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if signing, persistence, or announcement fails.
+    pub async fn link_owned_by(
+        &self,
+        entity_dest: Destination,
+        org_dest: Destination,
+        label: &str,
+    ) -> Result<Destination> {
+        let rel = owned_by_relationship(entity_dest, org_dest);
+        self.publish_relationship(rel, &format!("OwnedBy:{label}"))
+            .await
+    }
+
     /// Creates and locally commits an `AssignedAsset` (`Asset -> Mission`) relationship,
     /// queueing it in the [`Outbox`] without waiting for remote delivery.
     ///

@@ -688,15 +688,19 @@ async fn seed_org3_mission(org3: &RdoNode) -> Result<Destination, Box<dyn std::e
     if let Some(mission) = find_local_object(org3, FIRE_MISSION_LABEL)? {
         return Ok(mission);
     }
-    org3.publish_organization("Incident Command", Some("Unified wildfire command".into()))
+    let org3_entity = org3
+        .publish_organization("Incident Command", Some("Unified wildfire command".into()))
         .await?;
-    Ok(org3
+    let mission = org3
         .publish_mission(
             FIRE_MISSION_LABEL,
             Some("Sector north wildfire response".into()),
             "MISSION_ACTIVE",
         )
-        .await?)
+        .await?;
+    org3.link_owned_by(mission, org3_entity, FIRE_MISSION_LABEL)
+        .await?;
+    Ok(mission)
 }
 
 fn verify_owner_statement(
@@ -937,7 +941,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r3akt_rdo_adapter::MultiTwinSnapshot;
+    use r3akt_rdo_adapter::{
+        MultiTwinSnapshot, ROLE_OWNED_ENTITY, ROLE_OWNER_ORGANIZATION, TYPE_OWNED_BY,
+    };
 
     async fn send_http_request(
         state: Arc<AppState>,
@@ -1090,5 +1096,34 @@ mod tests {
             .find(|r| r.iri == rel_iri)
             .expect("withdrawn relationship must still appear in snapshot");
         assert!(rel.withdrawn);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seed_org3_mission_links_mission_owned_by_incident_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let org3 = RdoNode::start(RdoNodeConfig::new("Incident Command", dir.path()))
+            .await
+            .expect("start org3");
+
+        let mission = seed_org3_mission(&org3).await.expect("seed org3 mission");
+        let org3_entity = find_local_object(&org3, "Incident Command")
+            .expect("lookup org3 entity")
+            .expect("Incident Command organization must exist");
+
+        let snap = org3.snapshot().expect("snapshot");
+        let mission_iri = object_iri(&mission);
+        let org_iri = object_iri(&org3_entity);
+        let rel = snap
+            .relationships
+            .iter()
+            .find(|r| {
+                r.type_iri == TYPE_OWNED_BY && r.source == mission_iri && r.destination == org_iri
+            })
+            .expect("Mission -> Incident Command OwnedBy relationship must exist");
+        assert_eq!(rel.source_role, ROLE_OWNED_ENTITY);
+        assert_eq!(rel.destination_role, ROLE_OWNER_ORGANIZATION);
+        assert!(!rel.withdrawn);
+
+        org3.stop().await;
     }
 }
