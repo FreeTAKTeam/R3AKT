@@ -184,6 +184,18 @@ impl KeyStore {
         SigningIdentity::from_private_bytes(&self.twin_private)
     }
 
+    /// Returns the Twin's 64-byte public identity.
+    #[must_use]
+    pub fn twin_public_identity(&self) -> rdo_core::PublicIdentity {
+        self.twin_signing_identity().public()
+    }
+
+    /// Returns the Twin's public key encoded as 128 lowercase hex characters.
+    #[must_use]
+    pub fn twin_public_key_hex(&self) -> String {
+        hex::encode(self.twin_public_identity().0)
+    }
+
     /// Generates and persists a fresh, unique private keypair for a new local object.
     ///
     /// # Errors
