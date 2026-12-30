@@ -657,7 +657,7 @@ impl RdoNode {
         let initiator = self.twin_public;
         let keys = self.keys.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let (version, obj_priv) = tokio::task::spawn_blocking(move || {
             let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
             let mut guard = owner
                 .lock()
@@ -691,15 +691,23 @@ impl RdoNode {
             if result.status != Status::Applied {
                 return Err(AdapterError::OpStatus(result.status));
             }
+            drop(guard);
             cache_entity_meta(&keys, &object_dest, &body)?;
             if name_changed {
                 keys.update_object_label(&object_dest, &body.name)?;
             }
-            result
+            let version = result
                 .version
-                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
+                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))?;
+            let obj_priv = keys
+                .load_object_private_identity(&object_dest)?
+                .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+            Ok((version, obj_priv))
         })
-        .await?
+        .await??;
+
+        self.announce_ephemeral(&obj_priv).await;
+        Ok(version)
     }
 
     /// Updates the `asset_status` of a locally owned `Asset` via a signed successor revision.
@@ -743,7 +751,7 @@ impl RdoNode {
         let policy = self.policy.clone();
         let initiator = self.twin_public;
 
-        let (version, is_rel) = tokio::task::spawn_blocking(move || {
+        let (version, is_rel, obj_priv) = tokio::task::spawn_blocking(move || {
             let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
             let mut guard = owner
                 .lock()
@@ -762,13 +770,18 @@ impl RdoNode {
             if result.status != Status::Applied {
                 return Err(AdapterError::OpStatus(result.status));
             }
+            drop(guard);
             let version = result
                 .version
                 .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))?;
-            Ok((version, is_rel))
+            let obj_priv = keys
+                .load_object_private_identity(&object_dest)?
+                .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+            Ok((version, is_rel, obj_priv))
         })
         .await??;
 
+        self.announce_ephemeral(&obj_priv).await;
         if is_rel {
             self.enqueue_outbox(object_dest);
         }
