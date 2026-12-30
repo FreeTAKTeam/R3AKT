@@ -339,11 +339,8 @@ impl RdoNode {
         destination: &Arc<Mutex<rns_transport::destination::SingleInputDestination>>,
     ) {
         let mut last = self.last_announce.lock().await;
-        if let Some(prev) = *last {
-            let remaining = MIN_ANNOUNCE_INTERVAL.saturating_sub(prev.elapsed());
-            if !remaining.is_zero() {
-                tokio::time::sleep(remaining).await;
-            }
+        if let Some(remaining) = last.and_then(|prev| announce_wait(prev.elapsed())) {
+            tokio::time::sleep(remaining).await;
         }
         self.transport.send_announce(destination, None).await;
         *last = Some(Instant::now());
@@ -1066,6 +1063,11 @@ fn spawn_announce_listener(
     })
 }
 
+/// Time left before the next announce may be sent, or `None` once the interval has expired.
+fn announce_wait(elapsed: Duration) -> Option<Duration> {
+    MIN_ANNOUNCE_INTERVAL.checked_sub(elapsed)
+}
+
 fn random_request_id() -> [u8; 16] {
     use rand_core::{OsRng, RngCore};
     let mut id = [0u8; 16];
@@ -1078,4 +1080,19 @@ fn random_request_id() -> [u8; 16] {
 pub fn object_destination(identity: &PrivateIdentity) -> Destination {
     let signing = SigningIdentity::from_private_bytes(&identity.to_private_key_bytes());
     ObjectIdentity::new(signing.public()).destination()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announce_wait_handles_an_expired_interval() {
+        let tick = Duration::from_millis(1);
+        assert_eq!(announce_wait(Duration::ZERO), Some(MIN_ANNOUNCE_INTERVAL));
+        assert_eq!(announce_wait(Duration::from_millis(599)), Some(tick));
+        assert_eq!(announce_wait(MIN_ANNOUNCE_INTERVAL), Some(Duration::ZERO));
+        assert_eq!(announce_wait(MIN_ANNOUNCE_INTERVAL + tick), None);
+        assert_eq!(announce_wait(Duration::MAX), None);
+    }
 }
