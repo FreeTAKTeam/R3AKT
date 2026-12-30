@@ -1,15 +1,17 @@
 //! Closed-Fabric RDO node runtime wrapping `OwnerService`, `RecordService`,
 //! `ReferenceService`, `Outbox`, announce discovery, and `RecordFetch` refresh.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use rdo_core::batch::Outcome;
 use rdo_core::cbor::Value;
 use rdo_core::identity::sha256;
-use rdo_core::references::{MAX_REFERENCES, Query};
 use rdo_core::relation::RELATIONSHIP;
 use rdo_core::rns::offers::{Delivery, Outbox};
 use rdo_core::rns::records::{FetchLimits, RecordFetch, RecordService};
@@ -32,8 +34,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::codec::{
-    AssetStatus, EntityBody, assigned_asset_relationship, object_iri, owned_by_relationship,
-    twin_iri,
+    AssetStatus, EntityBody, TYPE_ASSET, TYPE_MISSION, TYPE_ORGANIZATION,
+    assigned_asset_relationship, object_iri, owned_by_relationship, twin_iri,
 };
 use crate::error::{AdapterError, Result};
 use crate::keys::{CachedEntityMeta, CachedRelationshipMeta, KeyStore};
@@ -46,6 +48,35 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Reticulum 1.5.2 relays do not trigger their 3.0 Hz new-interface burst hold.
 const MIN_ANNOUNCE_INTERVAL: Duration = Duration::from_millis(600);
 const RDO_OBJECT_FULL_NAME: &str = "rdo.object";
+/// Known foreign objects that one refresh fetches again. A Twin with more takes several rounds,
+/// so that refreshing 100,000 objects does not keep the Fabric and every core busy.
+const REFRESH_SHARE: usize = 2048;
+/// Room for the replicas of some 100,000 objects of each peer; the default holds about 12,000.
+const REPLICA_LIMITS: rdo_core::store::ReplicaLimits = rdo_core::store::ReplicaLimits {
+    per_sender: 256 * 1024 * 1024,
+    total: 1024 * 1024 * 1024,
+};
+
+/// A stored record as a snapshot shows it; an object with the Twin that owns it, if known.
+#[derive(Clone)]
+enum SnapshotEntry {
+    Object(ObjectSnapshot, Option<Destination>),
+    Relationship(RelationshipSnapshot),
+}
+
+/// What `rdo.db` holds at one moment.
+struct Stored {
+    /// Each record's hash, which changes with it.
+    stamps: HashMap<Destination, u64>,
+    /// Each target with a relationship that names it.
+    references: Vec<(Destination, Destination)>,
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Configuration for starting an [`RdoNode`].
 #[derive(Debug, Clone)]
@@ -159,6 +190,18 @@ pub struct RefreshReport {
     pub failed: usize,
 }
 
+/// Partial update patch for a locally owned `r3akt-core` entity.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EntityUpdate {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub asset_type: Option<String>,
+    pub asset_status: Option<String>,
+    pub quantity: Option<Option<String>>,
+    pub unit: Option<Option<String>>,
+    pub mission_status: Option<String>,
+}
+
 /// Live RDO node running `OwnerService`, `RecordService`, `ReferenceService`, and `Outbox`.
 pub struct RdoNode {
     label: String,
@@ -174,6 +217,17 @@ pub struct RdoNode {
     transport: Arc<Transport>,
     owners: Arc<OwnerService>,
     outbox: Mutex<Outbox>,
+    pending_outbox: StdMutex<Vec<Destination>>,
+    /// Announced since the last refresh.
+    fresh: Arc<StdMutex<BTreeSet<Destination>>>,
+    /// Where the last refresh stopped in `discovered`.
+    last_refreshed: StdMutex<Option<Destination>>,
+    /// A second connection to `rdo.db`, only to see what changed there.
+    watch: StdMutex<rusqlite::Connection>,
+    /// Names this run of the node in [`RdoNode::snapshot_version`].
+    run: [u8; 16],
+    online_changes: AtomicU64,
+    snapshot_entries: StdMutex<HashMap<Destination, (u64, SnapshotEntry)>>,
     last_announce: Mutex<Option<Instant>>,
     discovered: Arc<StdMutex<BTreeSet<Destination>>>,
     peer_online: StdMutex<BTreeMap<Destination, bool>>,
@@ -244,14 +298,22 @@ impl RdoNode {
         let discovered_set: BTreeSet<Destination> = keys.load_discovered()?.into_iter().collect();
         let discovered = Arc::new(StdMutex::new(discovered_set));
 
+        let fresh = Arc::new(StdMutex::new(BTreeSet::new()));
+        let watch = rusqlite::Connection::open(&rdo_path)?;
+
         let outbox = Outbox::new(owners.clone(), twin_identity.clone());
 
         let record_service = RecordService::for_owner(owners.clone());
         let reference_service = ReferenceService::for_owner(owners.clone(), store.clone());
         let owner_service = owners.clone();
 
-        let announce_task =
-            spawn_announce_listener(announce_rx, store.clone(), keys.clone(), discovered.clone());
+        let announce_task = spawn_announce_listener(
+            announce_rx,
+            store.clone(),
+            keys.clone(),
+            discovered.clone(),
+            fresh.clone(),
+        );
 
         let services = vec![
             tokio::spawn(async move {
@@ -280,6 +342,13 @@ impl RdoNode {
             transport,
             owners,
             outbox: Mutex::new(outbox),
+            pending_outbox: StdMutex::new(Vec::new()),
+            fresh,
+            last_refreshed: StdMutex::new(None),
+            watch: StdMutex::new(watch),
+            run: random_request_id(),
+            online_changes: AtomicU64::new(0),
+            snapshot_entries: StdMutex::new(HashMap::new()),
             last_announce: Mutex::new(None),
             discovered,
             peer_online: StdMutex::new(BTreeMap::new()),
@@ -468,6 +537,38 @@ impl RdoNode {
         self.publish_entity(body, &name).await
     }
 
+    /// Publishes an `OwnedBy` (`entity -> Organization`) relationship owned by this Twin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if signing, persistence, or announcement fails.
+    pub async fn link_owned_by(
+        &self,
+        entity_dest: Destination,
+        org_dest: Destination,
+        label: &str,
+    ) -> Result<Destination> {
+        let rel = owned_by_relationship(entity_dest, org_dest);
+        self.publish_relationship(rel, &format!("OwnedBy:{label}"))
+            .await
+    }
+
+    /// Creates and locally commits an `AssignedAsset` (`Asset -> Mission`) relationship,
+    /// queueing it in the [`Outbox`] without waiting for remote delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if publishing or persisting the relationship fails.
+    pub async fn create_assigned_asset(
+        &self,
+        asset_dest: Destination,
+        mission_dest: Destination,
+    ) -> Result<Destination> {
+        let rel = assigned_asset_relationship(asset_dest, mission_dest);
+        self.publish_relationship(rel, &format!("AssignedAsset:{}", hex::encode(asset_dest)))
+            .await
+    }
+
     /// Creates a locally owned `AssignedAsset` (`Asset -> Mission`) relationship and delivers
     /// it via [`Outbox`] to remote endpoint nodes.
     ///
@@ -479,18 +580,126 @@ impl RdoNode {
         asset_dest: Destination,
         mission_dest: Destination,
     ) -> Result<(Destination, Vec<Delivery>)> {
-        let rel = assigned_asset_relationship(asset_dest, mission_dest);
-        let rel_dest = self
-            .publish_relationship(rel, &format!("AssignedAsset:{}", hex::encode(asset_dest)))
-            .await?;
+        let rel_dest = self.create_assigned_asset(asset_dest, mission_dest).await?;
         let deliveries = self.deliver_outbox().await;
         Ok((rel_dest, deliveries))
+    }
+
+    /// Returns `true` if this node holds the key of `dest`, whether or not it is in memory.
+    #[must_use]
+    pub fn is_owned_locally(&self, dest: &Destination) -> bool {
+        matches!(self.keys.object_is_relationship(dest), Ok(Some(_)))
+    }
+
+    /// Returns `true` if `dest` is a locally owned relationship (including withdrawn ones).
+    #[must_use]
+    pub fn is_local_relationship(&self, dest: &Destination) -> bool {
+        matches!(self.keys.object_is_relationship(dest), Ok(Some(true)))
     }
 
     /// Delivers all queued outbox relationship offers.
     pub async fn deliver_outbox(&self) -> Vec<Delivery> {
         let mut outbox = self.outbox.lock().await;
+        let pending = std::mem::take(
+            &mut *self
+                .pending_outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for dest in pending {
+            outbox.add(&dest);
+        }
         outbox.deliver(self.timeout).await
+    }
+
+    fn enqueue_outbox(&self, dest: Destination) {
+        self.pending_outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dest);
+    }
+
+    /// Returns the first non-withdrawn locally owned `Organization` destination, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the stored keys or records fails.
+    pub fn local_organization(&self) -> Result<Option<Destination>> {
+        for stored in self.keys.load_object_keys()? {
+            if stored.kind == TYPE_ORGANIZATION
+                && let Some(record) = self.record(&stored.destination)?
+                && !record.revision().is_withdrawal()
+            {
+                return Ok(Some(stored.destination));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Updates a locally owned `r3akt-core` entity via a signed successor revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object is unknown, not an entity, withdrawn, fails validation,
+    /// or is rejected by policy.
+    pub async fn update_entity(
+        &self,
+        object_dest: Destination,
+        updates: EntityUpdate,
+    ) -> Result<Digest> {
+        if self.is_local_relationship(&object_dest) {
+            return Err(AdapterError::Validation("object is not an entity".into()));
+        }
+        let owners = self.owners.clone();
+        let store = self.store.clone();
+        let history_window = self.history_window;
+        let policy = self.policy.clone();
+        let initiator = self.twin_public;
+        let keys = self.keys.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
+            let mut guard = owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let head = guard.head().clone();
+            if head.relation().is_some() {
+                return Err(AdapterError::Validation("object is not an entity".into()));
+            }
+            if head.is_withdrawal() {
+                return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
+            }
+            let raw_body = head
+                .body
+                .as_ref()
+                .ok_or_else(|| AdapterError::Withdrawn(object_iri(&object_dest)))?;
+            let mut body = EntityBody::from_cbor_map(raw_body)?;
+            let name_changed = apply_entity_update(&mut body, updates)?;
+            let cbor_body = body.to_cbor_map()?;
+            let now = system_clock();
+            let req = Request::propose(
+                random_request_id(),
+                object_dest,
+                head.id,
+                cbor_body,
+                now + 120,
+            );
+            let encoded = guard
+                .handle(Some(&initiator), &object_dest, &req.encode(), now, &*policy)
+                .ok_or_else(|| AdapterError::Validation("owner dropped local propose".into()))?;
+            let result = OpResult::decode(&encoded)?;
+            if result.status != Status::Applied {
+                return Err(AdapterError::OpStatus(result.status));
+            }
+            cache_entity_meta(&keys, &object_dest, &body)?;
+            if name_changed {
+                keys.update_object_label(&object_dest, &body.name)?;
+            }
+            result
+                .version
+                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
+        })
+        .await?
     }
 
     /// Updates the `asset_status` of a locally owned `Asset` via a signed successor revision.
@@ -504,47 +713,14 @@ impl RdoNode {
         asset_dest: Destination,
         new_status: AssetStatus,
     ) -> Result<Digest> {
-        let owners = self.owners.clone();
-        let store = self.store.clone();
-        let keys = self.keys.clone();
-        let history_window = self.history_window;
-        let policy = self.policy.clone();
-        let initiator = self.twin_public;
-
-        tokio::task::spawn_blocking(move || {
-            let owner = open_local_owner(&owners, &store, &keys, history_window, &asset_dest)?;
-            let mut guard = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let head = guard.head().clone();
-            let raw_body = head
-                .body
-                .as_ref()
-                .ok_or_else(|| AdapterError::Withdrawn(object_iri(&asset_dest)))?;
-            let mut body = EntityBody::from_cbor_map(raw_body)?;
-            body.asset_status = Some(new_status);
-            let cbor_body = body.to_cbor_map()?;
-            let now = system_clock();
-            let req = Request::propose(
-                random_request_id(),
-                asset_dest,
-                head.id,
-                cbor_body,
-                now + 120,
-            );
-            let encoded = guard
-                .handle(Some(&initiator), &asset_dest, &req.encode(), now, &*policy)
-                .ok_or_else(|| AdapterError::Validation("owner dropped local propose".into()))?;
-            let result = OpResult::decode(&encoded)?;
-            if result.status != Status::Applied {
-                return Err(AdapterError::OpStatus(result.status));
-            }
-            cache_entity_meta(&keys, &asset_dest, &body)?;
-            result
-                .version
-                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
-        })
-        .await?
+        self.update_entity(
+            asset_dest,
+            EntityUpdate {
+                asset_status: Some(new_status.as_str().to_owned()),
+                ..EntityUpdate::default()
+            },
+        )
+        .await
     }
 
     /// Issues a terminal `Request::withdraw` on a locally owned object.
@@ -554,6 +730,12 @@ impl RdoNode {
     ///
     /// Returns an error if the object is unknown, already withdrawn, or rejected by policy.
     pub async fn withdraw_object(&self, object_dest: Destination) -> Result<Digest> {
+        // A withdrawal has no body: snapshots then show what is cached here.
+        if self.is_owned_locally(&object_dest)
+            && let Some(record) = self.record(&object_dest)?
+        {
+            self.cache_record_metadata(&object_dest, &record)?;
+        }
         let owners = self.owners.clone();
         let store = self.store.clone();
         let keys = self.keys.clone();
@@ -588,7 +770,7 @@ impl RdoNode {
         .await??;
 
         if is_rel {
-            self.outbox.lock().await.add(&object_dest);
+            self.enqueue_outbox(object_dest);
         }
         Ok(version)
     }
@@ -647,7 +829,7 @@ impl RdoNode {
                     sender,
                     now: system_clock(),
                     scope: rdo_core::store::Scope::Any,
-                    limits: rdo_core::store::ReplicaLimits::default(),
+                    limits: REPLICA_LIMITS,
                 };
                 if self.store.keep(&[(*record).clone()], &terms)?.first() == Some(&true) {
                     self.cache_record_metadata(&item_dest, &record)?;
@@ -700,72 +882,143 @@ impl RdoNode {
     ///
     /// Returns an error only if local persistence fails; unreachable peers increment `failed`.
     pub async fn refresh_foreign_objects(&self) -> Result<RefreshReport> {
-        let targets = self.discovered_objects();
-        let mut report = RefreshReport::default();
-        let limits = FetchLimits {
-            timeout: self.timeout,
-            ..FetchLimits::default()
-        };
+        let targets = self.next_refresh_targets();
+        self.refresh_objects(targets).await
+    }
 
+    /// The objects of the next refresh: those announced since the last one, then the next
+    /// [`REFRESH_SHARE`] known ones in turn. A node that knows fewer refreshes them all.
+    fn next_refresh_targets(&self) -> Vec<Destination> {
+        let mut targets = std::mem::take(&mut *lock(&self.fresh));
+        let known = lock(&self.discovered);
+        let mut last = lock(&self.last_refreshed);
+        let after = last.map_or(Bound::Unbounded, Bound::Excluded);
+        let turn = known.range((after, Bound::Unbounded)).chain(known.iter());
+        for dest in turn.take(REFRESH_SHARE.min(known.len())) {
+            targets.insert(*dest);
+            *last = Some(*dest);
+        }
+        targets.into_iter().collect()
+    }
+
+    /// Fetches the current heads of `targets` and stores what changed. Objects of one owner
+    /// share a Link, because the owner's node answers for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if local persistence fails; unreachable peers increment `failed`.
+    pub async fn refresh_objects(
+        &self,
+        targets: impl IntoIterator<Item = Destination>,
+    ) -> Result<RefreshReport> {
+        let mut report = RefreshReport::default();
+        let mut by_owner: BTreeMap<Destination, Vec<Destination>> = BTreeMap::new();
+        let mut groups = Vec::new();
         for dest in targets {
             if matches!(BoundedOwnerStore::exists(&*self.store, &dest), Ok(true)) {
                 continue;
             }
-            let prev_owner = self.cached_owner_twin(&dest);
-            let fetch_res = async {
-                let resolved = object::resolve(&self.transport, &dest, self.timeout).await?;
-                let link = object::open_link(
-                    &self.transport,
-                    &self.twin_identity,
-                    &resolved,
-                    self.timeout,
-                )
-                .await?;
-                let mut fetch = RecordFetch::new([dest]);
-                let batch = fetch.next(&self.transport, &link, &limits).await;
-                let _ = self.transport.teardown_link(&link).await;
-                batch
-            }
-            .await;
-
-            if let Ok(Some(items)) = fetch_res {
-                for (item_dest, outcome) in items {
-                    if let Outcome::Record(record) = outcome {
-                        // `RecordFetch` verified the key->dest binding, revision signature,
-                        // and any attached OwnerStatement via `Record::accept`.
-                        let owner_twin = record.statement().map(|s| s.twin().hash());
-                        let sender = owner_twin.unwrap_or(item_dest);
-                        let terms = rdo_core::store::Terms {
-                            sender,
-                            now: system_clock(),
-                            scope: rdo_core::store::Scope::Any,
-                            limits: rdo_core::store::ReplicaLimits::default(),
-                        };
-                        let kept = self.store.keep(&[(*record).clone()], &terms)?;
-                        if kept.first() == Some(&true) {
-                            self.cache_record_metadata(&item_dest, &record)?;
-                            report.fetched += 1;
-                            if record.revision().is_withdrawal() {
-                                report.withdrawn += 1;
-                            }
-                            if let Some(twin) = owner_twin {
-                                self.set_peer_online(twin, true);
-                            }
-                        } else {
-                            report.failed += 1;
-                        }
-                    } else {
-                        report.failed += 1;
-                    }
-                }
-            } else {
-                report.failed += 1;
-                if let Some(twin) = prev_owner {
-                    self.set_peer_online(twin, false);
-                }
+            match self.cached_owner_twin(&dest) {
+                Some(owner) => by_owner.entry(owner).or_default().push(dest),
+                None => groups.push((None, vec![dest])),
             }
         }
+        groups.extend(
+            by_owner
+                .into_iter()
+                .map(|(owner, objects)| (Some(owner), objects)),
+        );
+        for (owner, objects) in groups {
+            self.refresh_group(owner, objects, &mut report).await?;
+        }
         Ok(report)
+    }
+
+    async fn refresh_group(
+        &self,
+        owner: Option<Destination>,
+        objects: Vec<Destination>,
+        report: &mut RefreshReport,
+    ) -> Result<()> {
+        let limits = FetchLimits {
+            timeout: self.timeout,
+            ..FetchLimits::default()
+        };
+        let first = objects[0];
+        let mut fetch = RecordFetch::new(objects);
+        let opened = async {
+            let resolved = object::resolve(&self.transport, &first, self.timeout).await?;
+            object::open_link(
+                &self.transport,
+                &self.twin_identity,
+                &resolved,
+                self.timeout,
+            )
+            .await
+        };
+        let mut reached = false;
+        if let Ok(link) = opened.await {
+            let stored = loop {
+                match fetch.next(&self.transport, &link, &limits).await {
+                    Ok(Some(items)) => {
+                        reached = true;
+                        if let Err(error) = self.store_fetched(items, report) {
+                            break Err(error);
+                        }
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(_) => {
+                        reached = false;
+                        break Ok(());
+                    }
+                }
+            };
+            let _ = self.transport.teardown_link(&link).await;
+            stored?;
+        }
+        report.failed += fetch.remaining();
+        if !reached && let Some(owner) = owner {
+            self.set_peer_online(owner, false);
+        }
+        Ok(())
+    }
+
+    fn store_fetched(
+        &self,
+        items: Vec<(Destination, Outcome)>,
+        report: &mut RefreshReport,
+    ) -> Result<()> {
+        for (dest, outcome) in items {
+            // `RecordFetch` verified the key->dest binding, revision signature,
+            // and any attached OwnerStatement via `Record::accept`.
+            let Outcome::Record(record) = outcome else {
+                report.failed += 1;
+                continue;
+            };
+            let owner_twin = record.statement().map(|s| s.twin().hash());
+            let known = RecordStore::record(&*self.store, &dest)?;
+            if known.as_deref() != Some(&record.encode()[..]) {
+                let terms = rdo_core::store::Terms {
+                    sender: owner_twin.unwrap_or(dest),
+                    now: system_clock(),
+                    scope: rdo_core::store::Scope::Any,
+                    limits: REPLICA_LIMITS,
+                };
+                if self.store.keep(&[(*record).clone()], &terms)?.first() != Some(&true) {
+                    report.failed += 1;
+                    continue;
+                }
+                self.cache_record_metadata(&dest, &record)?;
+            }
+            report.fetched += 1;
+            if record.revision().is_withdrawal() {
+                report.withdrawn += 1;
+            }
+            if let Some(twin) = owner_twin {
+                self.set_peer_online(twin, true);
+            }
+        }
+        Ok(())
     }
 
     /// Reads the stored head `Record` for a local or replicated object from the shared `SqliteStore`.
@@ -792,29 +1045,40 @@ impl RdoNode {
         let mut seen_rels = BTreeSet::new();
         let mut local_dests = BTreeSet::new();
 
-        for stored in self.keys.load_object_keys()? {
-            local_dests.insert(stored.destination);
-            let Some(record) = self.record(&stored.destination)? else {
-                continue;
-            };
-            if stored.is_relationship {
-                seen_rels.insert(stored.destination);
-                relationships.push(self.build_relationship_snapshot(&stored.destination, &record)?);
-            } else {
-                local_objects.push(self.build_object_snapshot(
-                    &stored.destination,
-                    &record,
-                    &stored.label,
-                )?);
+        let stored = self.stored()?;
+        let owned = self.keys.load_object_keys()?;
+        let wanted: Vec<_> = owned
+            .iter()
+            .map(|k| (k.destination, Some(k.is_relationship), k.label.as_str()))
+            .collect();
+        for (key, entry) in owned.iter().zip(self.entries(&stored, &wanted)?) {
+            local_dests.insert(key.destination);
+            match entry {
+                Some(SnapshotEntry::Relationship(rel)) => {
+                    seen_rels.insert(key.destination);
+                    relationships.push(rel);
+                }
+                Some(SnapshotEntry::Object(object, _)) => local_objects.push(object),
+                None => {}
             }
         }
 
         let foreign_twins =
-            self.collect_foreign_twins(&local_dests, &mut seen_rels, &mut relationships)?;
+            self.collect_foreign_twins(&stored, &local_dests, &mut seen_rels, &mut relationships)?;
 
-        let mut query_targets: Vec<Destination> = local_dests.iter().copied().collect();
-        query_targets.extend(self.discovered_objects());
-        self.collect_referenced_relationships(&query_targets, &mut seen_rels, &mut relationships)?;
+        let known = lock(&self.discovered).clone();
+        let wanted: Vec<_> = stored
+            .references
+            .iter()
+            .filter(|(target, _)| local_dests.contains(target) || known.contains(target))
+            .filter(|(_, rel)| seen_rels.insert(*rel))
+            .map(|(_, rel)| (*rel, Some(true), ""))
+            .collect();
+        for entry in self.entries(&stored, &wanted)? {
+            if let Some(SnapshotEntry::Relationship(rel)) = entry {
+                relationships.push(rel);
+            }
+        }
 
         Ok(MultiTwinSnapshot {
             local_twin: LocalTwinSnapshot {
@@ -827,8 +1091,148 @@ impl RdoNode {
         })
     }
 
+    /// One stored object as [`RdoNode::snapshot`] shows it; `None` for a relationship.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding the stored record fails.
+    pub fn object_snapshot(&self, dest: &Destination) -> Result<Option<ObjectSnapshot>> {
+        match self.build_entry(dest, None, &object_iri(dest))? {
+            Some(SnapshotEntry::Object(object, _)) => Ok(Some(object)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads which records `rdo.db` holds, all at once: one lookup for each of 200,000 takes
+    /// seconds. This knows the tables of `rdo-core`, which has no call for it.
+    fn stored(&self) -> Result<Stored> {
+        let mut watch = lock(&self.watch);
+        let read = watch.transaction()?;
+        let mut stamps = HashMap::new();
+        for sql in [
+            "SELECT object, revision, statement FROM rdo_replicas",
+            "SELECT object, head, statement FROM rdo_objects",
+        ] {
+            let mut query = read.prepare(sql)?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut stamp = DefaultHasher::new();
+                row.get_ref(1)?
+                    .as_blob_or_null()
+                    .map_err(rusqlite::Error::from)?
+                    .hash(&mut stamp);
+                row.get_ref(2)?
+                    .as_blob_or_null()
+                    .map_err(rusqlite::Error::from)?
+                    .hash(&mut stamp);
+                stamps.insert(row.get(0)?, stamp.finish());
+            }
+        }
+        let references = read
+            .prepare("SELECT target, object FROM rdo_references ORDER BY target, object")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Stored { stamps, references })
+    }
+
+    /// The snapshot entries of stored objects, in the order of `wanted`: the destination,
+    /// whether it is a relationship where that is known, and the label to fall back to.
+    /// Checking a record's signatures is most of a snapshot's cost, so an entry is kept with
+    /// the stamp of its record and built again, on every core, only when that changed.
+    fn entries(
+        &self,
+        stored: &Stored,
+        wanted: &[(Destination, Option<bool>, &str)],
+    ) -> Result<Vec<Option<SnapshotEntry>>> {
+        let mut entries = Vec::with_capacity(wanted.len());
+        let mut changed = Vec::new();
+        {
+            let known = lock(&self.snapshot_entries);
+            for (i, (dest, ..)) in wanted.iter().enumerate() {
+                let stamp = stored.stamps.get(dest);
+                let entry = known.get(dest).filter(|(of, _)| Some(of) == stamp);
+                if let (None, Some(stamp)) = (entry, stamp) {
+                    changed.push((i, *stamp));
+                }
+                entries.push(entry.map(|(_, entry)| entry.clone()));
+            }
+        }
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let share = changed.len().div_ceil(cores).max(64);
+        let built: Vec<Vec<_>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = changed
+                .chunks(share)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|(i, _)| {
+                                let (dest, is_rel, label) = &wanted[*i];
+                                self.build_entry(dest, *is_rel, label)
+                            })
+                            .collect::<Result<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<_>>()
+        })?;
+        let mut known = lock(&self.snapshot_entries);
+        for ((i, stamp), entry) in changed.into_iter().zip(built.into_iter().flatten()) {
+            if let Some(entry) = &entry {
+                known.insert(wanted[i].0, (stamp, entry.clone()));
+            }
+            entries[i] = entry;
+        }
+        Ok(entries)
+    }
+
+    /// Changes whenever [`RdoNode::snapshot`] may: a reader that has the snapshot of this version
+    /// need not ask for it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails.
+    pub fn snapshot_version(&self) -> Result<String> {
+        let records: i64 =
+            lock(&self.watch).query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(format!(
+            "{}-{records}-{}-{}",
+            hex::encode(self.run),
+            self.keys.changes(),
+            self.online_changes.load(Ordering::Relaxed)
+        ))
+    }
+
+    fn build_entry(
+        &self,
+        dest: &Destination,
+        is_relationship: Option<bool>,
+        label: &str,
+    ) -> Result<Option<SnapshotEntry>> {
+        let Some(record) = self.record(dest)? else {
+            return Ok(None);
+        };
+        let is_relationship = match is_relationship {
+            Some(known) => known,
+            None => self.is_relationship_record(dest, &record)?,
+        };
+        Ok(Some(if is_relationship {
+            SnapshotEntry::Relationship(self.build_relationship_snapshot(dest, &record)?)
+        } else {
+            let owner = record.statement().map(|s| s.twin().hash());
+            SnapshotEntry::Object(self.build_object_snapshot(dest, &record, label)?, owner)
+        }))
+    }
+
     fn collect_foreign_twins(
         &self,
+        stored: &Stored,
         local_dests: &BTreeSet<Destination>,
         seen_rels: &mut BTreeSet<Destination>,
         relationships: &mut Vec<RelationshipSnapshot>,
@@ -836,28 +1240,28 @@ impl RdoNode {
         let mut foreign_by_twin: BTreeMap<Destination, Vec<ObjectSnapshot>> = BTreeMap::new();
         let mut unknown_owner_objects = Vec::new();
 
-        for dest in self.discovered_objects() {
-            if local_dests.contains(&dest) {
-                continue;
-            }
-            let Some(record) = self.record(&dest)? else {
-                continue;
-            };
-            if self.is_relationship_record(&dest, &record)? {
-                if seen_rels.insert(dest) {
-                    relationships.push(self.build_relationship_snapshot(&dest, &record)?);
+        let found: Vec<(Destination, String)> = self
+            .discovered_objects()
+            .into_iter()
+            .filter(|dest| !local_dests.contains(dest))
+            .map(|dest| (dest, object_iri(&dest)))
+            .collect();
+        let wanted: Vec<_> = found
+            .iter()
+            .map(|(d, iri)| (*d, None, iri.as_str()))
+            .collect();
+        for ((dest, _), entry) in found.iter().zip(self.entries(stored, &wanted)?) {
+            match entry {
+                Some(SnapshotEntry::Relationship(rel)) => {
+                    if seen_rels.insert(*dest) {
+                        relationships.push(rel);
+                    }
                 }
-                continue;
-            }
-            let fallback_label = object_iri(&dest);
-            let obj_snap = self.build_object_snapshot(&dest, &record, &fallback_label)?;
-            if let Some(stmt) = record.statement() {
-                foreign_by_twin
-                    .entry(stmt.twin().hash())
-                    .or_default()
-                    .push(obj_snap);
-            } else {
-                unknown_owner_objects.push(obj_snap);
+                Some(SnapshotEntry::Object(object, Some(owner))) => {
+                    foreign_by_twin.entry(owner).or_default().push(object);
+                }
+                Some(SnapshotEntry::Object(object, None)) => unknown_owner_objects.push(object),
+                None => {}
             }
         }
 
@@ -895,41 +1299,6 @@ impl RdoNode {
             });
         }
         Ok(foreign_twins)
-    }
-
-    fn collect_referenced_relationships(
-        &self,
-        query_targets: &[Destination],
-        seen_rels: &mut BTreeSet<Destination>,
-        relationships: &mut Vec<RelationshipSnapshot>,
-    ) -> Result<()> {
-        for &target in query_targets {
-            let mut after = None;
-            loop {
-                let query = Query {
-                    after,
-                    ..Query::new(target)
-                };
-                let ids = self.store.referring(&query, MAX_REFERENCES)?;
-                let count = ids.len();
-                for rel_dest in &ids {
-                    if !seen_rels.insert(*rel_dest) {
-                        continue;
-                    }
-                    if let Some(record) = self.record(rel_dest)? {
-                        relationships.push(self.build_relationship_snapshot(rel_dest, &record)?);
-                    }
-                }
-                if count < MAX_REFERENCES {
-                    break;
-                }
-                after = ids.last().copied();
-                if after.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Stops all background services and drops the node so TCP sockets close cleanly.
@@ -988,7 +1357,7 @@ impl RdoNode {
         };
         self.keys.save_relationship_meta(&dest, &meta)?;
         self.announce_ephemeral(&obj_priv).await;
-        self.outbox.lock().await.add(&dest);
+        self.enqueue_outbox(dest);
         Ok(dest)
     }
 
@@ -1112,11 +1481,83 @@ impl RdoNode {
     }
 
     fn set_peer_online(&self, twin: Destination, online: bool) {
-        self.peer_online
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(twin, online);
+        if lock(&self.peer_online).insert(twin, online) != Some(online) {
+            self.online_changes.fetch_add(1, Ordering::Relaxed);
+        }
     }
+}
+
+fn apply_entity_update(body: &mut EntityBody, updates: EntityUpdate) -> Result<bool> {
+    let mut name_changed = false;
+    if let Some(name) = updates.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation("name must not be empty".into()));
+        }
+        name_changed = trimmed != body.name;
+        trimmed.clone_into(&mut body.name);
+    }
+    if let Some(description) = updates.description {
+        body.description = description
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(asset_type) = updates.asset_type {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "asset_type is only valid for Asset".into(),
+            ));
+        }
+        let trimmed = asset_type.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation(
+                "asset_type must not be empty".into(),
+            ));
+        }
+        body.asset_type = Some(trimmed.to_owned());
+    }
+    if let Some(asset_status) = updates.asset_status {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "asset_status is only valid for Asset".into(),
+            ));
+        }
+        let parsed = asset_status.trim().parse::<AssetStatus>()?;
+        body.asset_status = Some(parsed);
+    }
+    if let Some(quantity) = updates.quantity {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "quantity is only valid for Asset".into(),
+            ));
+        }
+        body.quantity = quantity
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(unit) = updates.unit {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "unit is only valid for Asset".into(),
+            ));
+        }
+        body.unit = unit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+    if let Some(mission_status) = updates.mission_status {
+        if body.type_iri != TYPE_MISSION {
+            return Err(AdapterError::Validation(
+                "mission_status is only valid for Mission".into(),
+            ));
+        }
+        let trimmed = mission_status.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation(
+                "mission_status must not be empty".into(),
+            ));
+        }
+        body.mission_status = Some(trimmed.to_owned());
+    }
+    Ok(name_changed)
 }
 
 fn cache_entity_meta(keys: &KeyStore, dest: &Destination, body: &EntityBody) -> Result<()> {
@@ -1158,6 +1599,7 @@ fn spawn_announce_listener(
     store: Arc<SqliteStore>,
     keys: Arc<KeyStore>,
     discovered: Arc<StdMutex<BTreeSet<Destination>>>,
+    fresh: Arc<StdMutex<BTreeSet<Destination>>>,
 ) -> JoinHandle<()> {
     let expected_name_hash: [u8; 10] = sha256(RDO_OBJECT_FULL_NAME.as_bytes())[..10]
         .try_into()
@@ -1190,6 +1632,7 @@ fn spawn_announce_listener(
                 );
                 continue;
             }
+            lock(&fresh).insert(object_addr);
             let inserted = discovered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

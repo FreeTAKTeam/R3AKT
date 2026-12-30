@@ -25,6 +25,8 @@ thiserror = "2.0"
 tokio = { version = "1.44", features = ["full"] }
 
 [dev-dependencies]
+# Evaluation only: SPARQL view over accepted RDO records, in memory (no RocksDB).
+oxigraph = { version = "0.5.9", default-features = false }
 tempfile = "3"
 
 [lints]

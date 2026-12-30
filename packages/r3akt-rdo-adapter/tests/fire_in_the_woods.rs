@@ -17,13 +17,19 @@
 //!    withdrawal (`withdrawn: true`).
 //! 8. All 3 nodes restart from their `SQLite` files; Destinations are identical and terminal
 //!    withdrawal persists.
+//!
+//! After steps 4, 6, 7 and 8 an Oxigraph view of Org 3's accepted records answers one SPARQL
+//! query that crosses all three Twins (Mission → Asset → owning Organization).
+
+mod graph;
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::{Duration, Instant};
 
+use graph::GraphView;
 use r3akt_rdo_adapter::{
     AssetStatus, EntityBody, RdoNode, RdoNodeConfig, TYPE_ASSET, TYPE_ASSIGNED_ASSET, TYPE_MISSION,
-    TYPE_ORGANIZATION, TYPE_OWNED_BY, object_iri, twin_iri,
+    TYPE_ORGANIZATION, TYPE_OWNED_BY, object_iri, parse_object_iri, twin_iri,
 };
 use rand_core::OsRng;
 use rdo_core::{Destination, Status};
@@ -79,6 +85,22 @@ async fn wait_for_discovered(
             found.iter().map(object_iri).collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Reads every record that `node` holds and brings `view` up to date with it.
+fn sync_view(view: &GraphView, node: &RdoNode) {
+    let snapshot = node.snapshot().expect("snapshot");
+    let objects = snapshot.local_twin.objects.iter();
+    let foreign = snapshot.foreign_twins.iter().flat_map(|t| &t.objects);
+    let iris = objects
+        .chain(foreign)
+        .map(|o| &o.iri)
+        .chain(snapshot.relationships.iter().map(|r| &r.iri));
+    for iri in iris {
+        let dest = parse_object_iri(iri).expect("object IRI");
+        let record = node.record(&dest).expect("read record");
+        view.apply(&record.expect("snapshot object has a record"));
     }
 }
 
@@ -287,6 +309,35 @@ async fn fire_in_the_woods_three_twin_closed_fabric() {
         "org1 snapshot missing OwnedBy relationship"
     );
 
+    // One query crosses three Twins: Org 3's Mission and assignments, the Assets and Organizations
+    // of Org 1 and Org 2. Each row names the Twin that owns the Asset.
+    let row = |asset: &str, status: &str, organization: &str, twin: Destination| {
+        [asset, status, organization, &twin_iri(&twin)].map(str::to_owned)
+    };
+    let drone_row = row(
+        "Thermal Drone",
+        "AVAILABLE",
+        "Search & Rescue",
+        org2.twin_id(),
+    );
+    let view = GraphView::new();
+    sync_view(&view, &org3);
+    assert_eq!(
+        view.mission_assets(&mission),
+        [
+            drone_row.clone(),
+            row(
+                "Water Tanker #1",
+                "AVAILABLE",
+                "Forestry Department",
+                org1.twin_id()
+            ),
+        ]
+    );
+    let quads = view.len();
+    sync_view(&view, &org3);
+    assert_eq!(view.len(), quads, "applying the same heads changes nothing");
+
     // Org 3 attempts to mutate Org 1's Asset -> MUST be rejected with NOT_AUTHORIZED.
     let forged_body = EntityBody::asset(
         "Water Tanker #1",
@@ -343,6 +394,21 @@ async fn fire_in_the_woods_three_twin_closed_fabric() {
     );
     assert!(!tanker_maint.withdrawn);
 
+    // The new revision replaces the old one in the view: one row, one status.
+    sync_view(&view, &org3);
+    assert_eq!(
+        view.mission_assets(&mission),
+        [
+            drone_row.clone(),
+            row(
+                "Water Tanker #1",
+                "MAINTENANCE",
+                "Forestry Department",
+                org1.twin_id()
+            ),
+        ]
+    );
+
     // Org 1 issues Request::withdraw on Water Tanker #1; Org 3 refreshes and observes terminal withdrawal.
     org1.withdraw_object(tanker).await.expect("withdraw tanker");
     let report = org3
@@ -370,6 +436,13 @@ async fn fire_in_the_woods_three_twin_closed_fabric() {
         .find(|o| o.iri == object_iri(&tanker))
         .expect("withdrawn tanker still visible in snapshot");
     assert!(tanker_w.withdrawn, "tanker must be marked withdrawn: true");
+
+    sync_view(&view, &org3);
+    assert_eq!(
+        view.mission_assets(&mission),
+        std::slice::from_ref(&drone_row),
+        "a withdrawn Asset leaves the view"
+    );
 
     // Save pre-restart identities and Destinations.
     let org1_twin = org1.twin_id();
@@ -453,6 +526,12 @@ async fn fire_in_the_woods_three_twin_closed_fabric() {
         org3_tanker_r.withdrawn,
         "tanker withdrawal must persist on org3 after restart"
     );
+
+    // The view is disposable: a new one built from Org 3's SQLite file gives the same answer.
+    let rebuilt = GraphView::new();
+    sync_view(&rebuilt, &org3_r);
+    assert_eq!(rebuilt.mission_assets(&mission), [drone_row]);
+    assert_eq!(rebuilt.len(), view.len());
 
     org1_r.stop().await;
     org2_r.stop().await;
