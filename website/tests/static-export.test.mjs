@@ -69,7 +69,7 @@ test("the Fabric page has its own metadata, content and links to and from R3AKT"
   const image = pick(fabricPage, /<meta property="og:image" content="https:\/\/freetakteam\.github\.io\/R3AKT\/([^"]+)"/);
   assert.ok(existsSync(path.join(root, image)), `Missing social image ${image}`);
   assert.ok(readFileSync(path.join(root, "sitemap.xml"), "utf8").includes(`<loc>${url}</loc>`));
-  for (const text of ["FORMERLY LXMF-RS", "Reticulum networking and LXMF messaging in Rust.", "Get started", fabric.tag, `lxmf = &quot;${fabric.version}&quot;`]) assert.ok(fabricPage.includes(text), `Missing ${text}`);
+  for (const text of ["FORMERLY LXMF-RS", "Reticulum networking, LXMF messaging and shared objects in Rust.", "Distributed Objects.", "Status: draft", `tag = &quot;${fabric.tag}&quot;`, "Get started", fabric.tag, `lxmf = &quot;${fabric.version}&quot;`]) assert.ok(fabricPage.includes(text), `Missing ${text}`);
   assert.ok(html.includes(`href="${base}fabric/"`), "The home page must link to the Fabric page");
   assert.ok(fabricPage.includes(`href="${base}"`), "The Fabric page must link back to R3AKT");
 });
