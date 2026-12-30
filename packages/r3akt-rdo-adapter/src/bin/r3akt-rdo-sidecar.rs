@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use r3akt_rdo_adapter::{
-    AdapterError, AssetStatus, RdoNode, RdoNodeConfig, TYPE_ASSIGNED_ASSET, object_iri,
-    parse_object_iri, twin_iri,
+    AdapterError, AssetStatus, EntityUpdate, RdoNode, RdoNodeConfig, TYPE_ASSET,
+    TYPE_ASSIGNED_ASSET, TYPE_MISSION, TYPE_ORGANIZATION, object_iri, parse_object_iri, twin_iri,
 };
 use rand_core::OsRng;
 use rdo_core::{Destination, PublicIdentity};
@@ -164,6 +164,24 @@ fn find_tanker_state(node: &RdoNode, tanker: &Destination) -> (Option<String>, O
 }
 
 #[derive(serde::Deserialize)]
+struct CreateObjectRequest {
+    type_iri: String,
+    name: String,
+    description: Option<String>,
+    asset_type: Option<String>,
+    asset_status: Option<String>,
+    quantity: Option<String>,
+    unit: Option<String>,
+    mission_status: Option<String>,
+    owner_org_iri: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WithdrawObjectRequest {
+    iri: String,
+}
+
+#[derive(serde::Deserialize)]
 struct CreateRelationshipRequest {
     type_iri: String,
     source: String,
@@ -313,6 +331,288 @@ fn spawn_background_outbox_delivery(
     });
 }
 
+fn normalize_opt_string(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn is_known_foreign_object(node: &RdoNode, dest: &Destination) -> bool {
+    node.record(dest).ok().flatten().is_some() || node.discovered_objects().contains(dest)
+}
+
+fn resolve_owner_org(
+    node: &RdoNode,
+    owner_org_iri: Option<String>,
+) -> Result<Option<Destination>, (&'static str, String)> {
+    if let Some(raw) = normalize_opt_string(owner_org_iri) {
+        let dest = parse_object_iri(&raw)
+            .map_err(|err| ("400 Bad Request", json_error(&err.to_string())))?;
+        Ok(Some(dest))
+    } else {
+        node.local_organization()
+            .map_err(|err| (error_status(&err), json_error(&err.to_string())))
+    }
+}
+
+fn extract_required_str(
+    primary: Option<&serde_json::Map<String, serde_json::Value>>,
+    fallback: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let val = primary
+        .and_then(|m| m.get(key))
+        .or_else(|| fallback.get(key));
+    match val {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("field '{key}' must be a string")),
+    }
+}
+
+fn parse_entity_update(
+    root: &serde_json::Map<String, serde_json::Value>,
+    props: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<EntityUpdate, String> {
+    let mut updates = EntityUpdate {
+        name: extract_required_str(props, root, "name")?,
+        asset_type: extract_required_str(props, root, "asset_type")?,
+        asset_status: extract_required_str(props, root, "asset_status")?,
+        mission_status: extract_required_str(props, root, "mission_status")?,
+        ..EntityUpdate::default()
+    };
+    for (key, slot) in [
+        ("description", &mut updates.description),
+        ("quantity", &mut updates.quantity),
+        ("unit", &mut updates.unit),
+    ] {
+        let val = props.and_then(|m| m.get(key)).or_else(|| root.get(key));
+        match val {
+            None => {}
+            Some(serde_json::Value::Null) => *slot = Some(None),
+            Some(serde_json::Value::String(s)) => *slot = Some(Some(s.clone())),
+            Some(_) => return Err(format!("field '{key}' must be a string or null")),
+        }
+    }
+    Ok(updates)
+}
+
+async fn create_entity_from_request(
+    node: &RdoNode,
+    req: CreateObjectRequest,
+    name: &str,
+) -> Result<(Destination, &'static str, Option<Destination>), (&'static str, String)> {
+    let description = normalize_opt_string(req.description);
+    if req.type_iri == TYPE_ASSET || req.type_iri.ends_with("#Asset") {
+        let asset_type =
+            normalize_opt_string(req.asset_type).unwrap_or_else(|| String::from("equipment"));
+        let asset_status = match normalize_opt_string(req.asset_status) {
+            None => AssetStatus::Available,
+            Some(raw) => raw
+                .parse::<AssetStatus>()
+                .map_err(|err| ("400 Bad Request", json_error(&err.to_string())))?,
+        };
+        let quantity = normalize_opt_string(req.quantity);
+        let unit = normalize_opt_string(req.unit);
+        let owner_org = resolve_owner_org(node, req.owner_org_iri)?;
+        let (asset_dest, owned_by) = node
+            .publish_asset(
+                name.to_owned(),
+                description,
+                asset_type,
+                asset_status,
+                quantity,
+                unit,
+                owner_org,
+            )
+            .await
+            .map_err(|err| (error_status(&err), json_error(&err.to_string())))?;
+        Ok((asset_dest, TYPE_ASSET, owned_by))
+    } else if req.type_iri == TYPE_MISSION || req.type_iri.ends_with("#Mission") {
+        let mission_status = normalize_opt_string(req.mission_status)
+            .unwrap_or_else(|| String::from("MISSION_ACTIVE"));
+        let owner_org = resolve_owner_org(node, req.owner_org_iri)?;
+        let mission_dest = node
+            .publish_mission(name.to_owned(), description, mission_status)
+            .await
+            .map_err(|err| (error_status(&err), json_error(&err.to_string())))?;
+        let owned_by = if let Some(org_dest) = owner_org {
+            Some(
+                node.link_owned_by(mission_dest, org_dest, name)
+                    .await
+                    .map_err(|err| (error_status(&err), json_error(&err.to_string())))?,
+            )
+        } else {
+            None
+        };
+        Ok((mission_dest, TYPE_MISSION, owned_by))
+    } else if req.type_iri == TYPE_ORGANIZATION || req.type_iri.ends_with("#Organization") {
+        let org_dest = node
+            .publish_organization(name.to_owned(), description)
+            .await
+            .map_err(|err| (error_status(&err), json_error(&err.to_string())))?;
+        Ok((org_dest, TYPE_ORGANIZATION, None))
+    } else {
+        Err((
+            "400 Bad Request",
+            json_error(&format!("unsupported entity type_iri: {}", req.type_iri)),
+        ))
+    }
+}
+
+async fn handle_create_object(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
+    let req: CreateObjectRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json_error(&format!("invalid JSON body: {err}")),
+            );
+        }
+    };
+
+    let name = req.name.trim().to_owned();
+    if name.is_empty() {
+        return ("400 Bad Request", json_error("name must not be empty"));
+    }
+
+    let (dest, canonical_type_iri, owned_by) =
+        match create_entity_from_request(&node, req, &name).await {
+            Ok(created) => created,
+            Err(resp) => return resp,
+        };
+
+    if let Some(rel_dest) = owned_by {
+        spawn_background_outbox_delivery(node, rel_dest, "");
+    }
+
+    let mut response = serde_json::Map::new();
+    response.insert("iri".into(), serde_json::Value::String(object_iri(&dest)));
+    response.insert(
+        "type_iri".into(),
+        serde_json::Value::String(canonical_type_iri.to_owned()),
+    );
+    response.insert("label".into(), serde_json::Value::String(name));
+    if let Some(rel_dest) = owned_by {
+        response.insert(
+            "owned_by_iri".into(),
+            serde_json::Value::String(object_iri(&rel_dest)),
+        );
+    }
+    (
+        "201 Created",
+        serde_json::Value::Object(response).to_string(),
+    )
+}
+
+async fn handle_update_object(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
+    let raw: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json_error(&format!("invalid JSON body: {err}")),
+            );
+        }
+    };
+    let Some(root) = raw.as_object() else {
+        return (
+            "400 Bad Request",
+            json_error("request body must be a JSON object"),
+        );
+    };
+    let Some(iri_str) = root.get("iri").and_then(serde_json::Value::as_str) else {
+        return (
+            "400 Bad Request",
+            json_error("missing or invalid 'iri' field"),
+        );
+    };
+    let dest = match parse_object_iri(iri_str) {
+        Ok(dest) => dest,
+        Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
+    };
+
+    let props = match root.get("properties") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(map)) => Some(map),
+        Some(_) => {
+            return (
+                "400 Bad Request",
+                json_error("field 'properties' must be a JSON object"),
+            );
+        }
+    };
+
+    let updates = match parse_entity_update(root, props) {
+        Ok(updates) => updates,
+        Err(msg) => return ("400 Bad Request", json_error(&msg)),
+    };
+
+    if !node.is_owned_locally(&dest) {
+        if is_known_foreign_object(&node, &dest) {
+            return (
+                "403 Forbidden",
+                json_error("cannot modify an object owned by another Twin"),
+            );
+        }
+        return ("404 Not Found", json_error("unknown object"));
+    }
+
+    if node.is_local_relationship(&dest) {
+        return ("400 Bad Request", json_error("object is not an entity"));
+    }
+
+    match node.update_entity(dest, updates).await {
+        Ok(version) => {
+            let response = serde_json::json!({
+                "iri": object_iri(&dest),
+                "version": hex::encode(version),
+            });
+            ("200 OK", response.to_string())
+        }
+        Err(err) => (error_status(&err), json_error(&err.to_string())),
+    }
+}
+
+async fn handle_withdraw_object(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
+    let req: WithdrawObjectRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                "400 Bad Request",
+                json_error(&format!("invalid JSON body: {err}")),
+            );
+        }
+    };
+
+    let dest = match parse_object_iri(&req.iri) {
+        Ok(dest) => dest,
+        Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
+    };
+
+    if !node.is_owned_locally(&dest) {
+        if is_known_foreign_object(&node, &dest) {
+            return (
+                "403 Forbidden",
+                json_error("cannot withdraw an object owned by another Twin"),
+            );
+        }
+        return ("404 Not Found", json_error("unknown object"));
+    }
+
+    let is_rel = node.is_local_relationship(&dest);
+    if let Err(err) = node.withdraw_object(dest).await {
+        return (error_status(&err), json_error(&err.to_string()));
+    }
+    if is_rel {
+        spawn_background_outbox_delivery(node, dest, "withdrawal ");
+    }
+
+    let response = serde_json::json!({
+        "iri": object_iri(&dest),
+        "withdrawn": true,
+    });
+    ("200 OK", response.to_string())
+}
+
 async fn handle_create_relationship(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
     let req: CreateRelationshipRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
@@ -375,9 +675,7 @@ async fn handle_withdraw_relationship(node: Arc<RdoNode>, body: &[u8]) -> (&'sta
     };
 
     if !node.is_owned_locally(&rel_dest) {
-        let is_known_foreign = node.record(&rel_dest).ok().flatten().is_some()
-            || node.discovered_objects().contains(&rel_dest);
-        if is_known_foreign {
+        if is_known_foreign_object(&node, &rel_dest) {
             return (
                 "403 Forbidden",
                 json_error("cannot withdraw a relationship owned by another Twin"),
@@ -489,6 +787,24 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", "/healthz", _) => ("200 OK", String::from("{\"status\":\"ok\"}")),
         ("GET", "/v1/rdo/snapshot", AppState::Single(node)) => snapshot_response(node),
         ("GET", "/v1/rdo/snapshot", AppState::Demo(demo)) => snapshot_response(&demo.org3),
+        ("POST", "/v1/rdo/objects", AppState::Single(node)) => {
+            handle_create_object(Arc::clone(node), &request.body).await
+        }
+        ("POST", "/v1/rdo/objects", AppState::Demo(demo)) => {
+            handle_create_object(Arc::clone(&demo.org3), &request.body).await
+        }
+        ("POST", "/v1/rdo/objects/update", AppState::Single(node)) => {
+            handle_update_object(Arc::clone(node), &request.body).await
+        }
+        ("POST", "/v1/rdo/objects/update", AppState::Demo(demo)) => {
+            handle_update_object(Arc::clone(&demo.org3), &request.body).await
+        }
+        ("POST", "/v1/rdo/objects/withdraw", AppState::Single(node)) => {
+            handle_withdraw_object(Arc::clone(node), &request.body).await
+        }
+        ("POST", "/v1/rdo/objects/withdraw", AppState::Demo(demo)) => {
+            handle_withdraw_object(Arc::clone(&demo.org3), &request.body).await
+        }
         ("POST", "/v1/rdo/relationships", AppState::Single(node)) => {
             handle_create_relationship(Arc::clone(node), &request.body).await
         }
@@ -509,6 +825,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
             _,
             "/healthz"
             | "/v1/rdo/snapshot"
+            | "/v1/rdo/objects"
+            | "/v1/rdo/objects/update"
+            | "/v1/rdo/objects/withdraw"
             | "/v1/rdo/relationships"
             | "/v1/rdo/relationships/withdraw",
             _,
@@ -848,6 +1167,9 @@ fn print_demo_banner(listen: &str, demo: &DemoState) {
     println!("  Control Endpoints :");
     println!("    GET  {base_url}/healthz");
     println!("    GET  {base_url}/v1/rdo/snapshot");
+    println!("    POST {base_url}/v1/rdo/objects");
+    println!("    POST {base_url}/v1/rdo/objects/update");
+    println!("    POST {base_url}/v1/rdo/objects/withdraw");
     println!("    POST {base_url}/v1/rdo/relationships");
     println!("    POST {base_url}/v1/rdo/relationships/withdraw");
     println!("    POST {base_url}/v1/demo/maintenance");
@@ -1125,5 +1447,270 @@ mod tests {
         assert!(!rel.withdrawn);
 
         org3.stop().await;
+    }
+
+    async fn post_json(
+        state: &Arc<AppState>,
+        path: &str,
+        payload: serde_json::Value,
+    ) -> (String, String) {
+        let resp = send_http_request(Arc::clone(state), "POST", path, &payload.to_string()).await;
+        let (status, body) = split_status_and_body(&resp);
+        (status.to_owned(), body.to_owned())
+    }
+
+    async fn fetch_snapshot(state: &Arc<AppState>) -> MultiTwinSnapshot {
+        let resp = send_http_request(Arc::clone(state), "GET", "/v1/rdo/snapshot", "").await;
+        let (status, body) = split_status_and_body(&resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        serde_json::from_str(body).expect("snapshot json")
+    }
+
+    async fn seed_crud_entities(state: &Arc<AppState>) -> (String, String, String, String, String) {
+        let (status, body) = post_json(
+            state,
+            "/v1/rdo/objects",
+            serde_json::json!({
+                "type_iri": TYPE_ORGANIZATION,
+                "name": "Incident Command",
+                "description": "Local command org"
+            }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 201 Created", "unexpected: {body}");
+        let org_iri = serde_json::from_str::<serde_json::Value>(&body).expect("org json")["iri"]
+            .as_str()
+            .expect("org iri")
+            .to_owned();
+
+        let (status, body) = post_json(
+            state,
+            "/v1/rdo/objects",
+            serde_json::json!({
+                "type_iri": TYPE_ASSET,
+                "name": "Command Radio",
+                "description": "VHF base station",
+                "quantity": "2",
+                "unit": "units"
+            }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 201 Created", "unexpected: {body}");
+        let asset_json: serde_json::Value = serde_json::from_str(&body).expect("asset json");
+        let asset_iri = asset_json["iri"].as_str().expect("asset iri").to_owned();
+        let asset_owned_by = asset_json["owned_by_iri"]
+            .as_str()
+            .expect("asset owned_by_iri")
+            .to_owned();
+
+        let (status, body) = post_json(
+            state,
+            "/v1/rdo/objects",
+            serde_json::json!({
+                "type_iri": TYPE_MISSION,
+                "name": "Sector Bravo Recon",
+                "description": "Check ridge line"
+            }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 201 Created", "unexpected: {body}");
+        let mission_json: serde_json::Value = serde_json::from_str(&body).expect("mission json");
+        let mission_iri = mission_json["iri"]
+            .as_str()
+            .expect("mission iri")
+            .to_owned();
+        let mission_owned_by = mission_json["owned_by_iri"]
+            .as_str()
+            .expect("mission owned_by_iri")
+            .to_owned();
+
+        (
+            org_iri,
+            asset_iri,
+            asset_owned_by,
+            mission_iri,
+            mission_owned_by,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn object_crud_create_update_withdraw_lifecycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node = Arc::new(
+            RdoNode::start(RdoNodeConfig::new("Incident Command", dir.path()))
+                .await
+                .expect("start node"),
+        );
+        let state = Arc::new(AppState::Single(Arc::clone(&node)));
+
+        let (org_iri, asset_iri, asset_owned_by, mission_iri, mission_owned_by) =
+            seed_crud_entities(&state).await;
+
+        let snap = fetch_snapshot(&state).await;
+        let asset_obj = snap
+            .local_twin
+            .objects
+            .iter()
+            .find(|o| o.iri == asset_iri)
+            .expect("asset in snapshot");
+        assert_eq!(asset_obj.properties["asset_type"], "equipment");
+        assert_eq!(asset_obj.properties["asset_status"], "AVAILABLE");
+        assert!(snap.local_twin.objects.iter().any(|o| {
+            o.iri == mission_iri && o.properties["mission_status"] == "MISSION_ACTIVE"
+        }));
+        assert!(snap.relationships.iter().any(|r| {
+            r.iri == asset_owned_by
+                && r.type_iri == TYPE_OWNED_BY
+                && r.source == asset_iri
+                && r.destination == org_iri
+        }));
+        assert!(snap.relationships.iter().any(|r| {
+            r.iri == mission_owned_by
+                && r.type_iri == TYPE_OWNED_BY
+                && r.source == mission_iri
+                && r.destination == org_iri
+        }));
+
+        let (status, body) = post_json(
+            &state,
+            "/v1/rdo/objects/update",
+            serde_json::json!({
+                "iri": asset_iri,
+                "properties": {
+                    "name": "Command Radio Alpha",
+                    "description": "Upgraded repeater",
+                    "asset_status": "MAINTENANCE"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 200 OK", "unexpected: {body}");
+        let snap = fetch_snapshot(&state).await;
+        let asset_obj = snap
+            .local_twin
+            .objects
+            .iter()
+            .find(|o| o.iri == asset_iri)
+            .expect("updated asset");
+        assert_eq!(asset_obj.label, "Command Radio Alpha");
+        assert_eq!(asset_obj.properties["description"], "Upgraded repeater");
+        assert_eq!(asset_obj.properties["asset_status"], "MAINTENANCE");
+
+        let (bad_status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/update",
+            serde_json::json!({ "iri": asset_iri, "properties": { "asset_status": "INVALID" } }),
+        )
+        .await;
+        assert_eq!(bad_status, "HTTP/1.1 400 Bad Request");
+        let (rel_status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/update",
+            serde_json::json!({ "iri": asset_owned_by, "properties": { "name": "Nope" } }),
+        )
+        .await;
+        assert_eq!(rel_status, "HTTP/1.1 400 Bad Request");
+
+        let (status, body) = post_json(
+            &state,
+            "/v1/rdo/objects/withdraw",
+            serde_json::json!({ "iri": asset_iri }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 200 OK", "unexpected: {body}");
+        let snap = fetch_snapshot(&state).await;
+        let asset_obj = snap
+            .local_twin
+            .objects
+            .iter()
+            .find(|o| o.iri == asset_iri)
+            .expect("withdrawn asset");
+        assert!(asset_obj.withdrawn);
+        assert_eq!(asset_obj.label, "Command Radio Alpha");
+
+        drop(state);
+        if let Ok(n) = Arc::try_unwrap(node) {
+            n.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn object_validation_methods_and_sovereignty_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let foreign_asset = [0x88u8; 16];
+        let foreign_iri = object_iri(&foreign_asset);
+        {
+            let ks = r3akt_rdo_adapter::KeyStore::open_or_create(
+                dir.path().join("keys.db"),
+                "Incident Command",
+            )
+            .expect("open keys db");
+            ks.record_discovered(&foreign_asset, 1)
+                .expect("record foreign discovered");
+        }
+        let node = Arc::new(
+            RdoNode::start(RdoNodeConfig::new("Incident Command", dir.path()))
+                .await
+                .expect("start node"),
+        );
+        let state = Arc::new(AppState::Single(Arc::clone(&node)));
+
+        for path in [
+            "/v1/rdo/objects",
+            "/v1/rdo/objects/update",
+            "/v1/rdo/objects/withdraw",
+        ] {
+            let resp = send_http_request(Arc::clone(&state), "GET", path, "").await;
+            assert_eq!(
+                split_status_and_body(&resp).0,
+                "HTTP/1.1 405 Method Not Allowed",
+                "path {path}"
+            );
+        }
+
+        for payload in [
+            serde_json::json!({ "type_iri": "urn:example#Bogus", "name": "Nope" }),
+            serde_json::json!({ "type_iri": TYPE_ASSET, "name": "   " }),
+            serde_json::json!({ "type_iri": TYPE_ASSET, "name": "Bad", "asset_status": "BOGUS" }),
+        ] {
+            let (status, _) = post_json(&state, "/v1/rdo/objects", payload).await;
+            assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        }
+
+        let unknown_iri = object_iri(&[0x77u8; 16]);
+        let (status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/update",
+            serde_json::json!({ "iri": unknown_iri, "properties": { "name": "X" } }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 404 Not Found");
+        let (status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/withdraw",
+            serde_json::json!({ "iri": unknown_iri }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 404 Not Found");
+
+        let (status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/update",
+            serde_json::json!({ "iri": foreign_iri, "properties": { "name": "Hijack" } }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 403 Forbidden");
+        let (status, _) = post_json(
+            &state,
+            "/v1/rdo/objects/withdraw",
+            serde_json::json!({ "iri": foreign_iri }),
+        )
+        .await;
+        assert_eq!(status, "HTTP/1.1 403 Forbidden");
+
+        drop(state);
+        if let Ok(n) = Arc::try_unwrap(node) {
+            n.stop().await;
+        }
     }
 }

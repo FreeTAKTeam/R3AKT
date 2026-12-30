@@ -27,8 +27,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::codec::{
-    AssetStatus, EntityBody, assigned_asset_relationship, object_iri, owned_by_relationship,
-    twin_iri,
+    AssetStatus, EntityBody, TYPE_ASSET, TYPE_MISSION, TYPE_ORGANIZATION,
+    assigned_asset_relationship, object_iri, owned_by_relationship, parse_object_iri, twin_iri,
 };
 use crate::error::{AdapterError, Result};
 use crate::keys::{CachedEntityMeta, CachedRelationshipMeta, KeyStore};
@@ -146,6 +146,18 @@ pub struct RefreshReport {
     pub fetched: usize,
     pub withdrawn: usize,
     pub failed: usize,
+}
+
+/// Partial update patch for a locally owned `r3akt-core` entity.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EntityUpdate {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub asset_type: Option<String>,
+    pub asset_status: Option<String>,
+    pub quantity: Option<Option<String>>,
+    pub unit: Option<Option<String>>,
+    pub mission_status: Option<String>,
 }
 
 /// Live RDO node running `OwnerService`, `RecordService`, `ReferenceService`, and `Outbox`.
@@ -518,6 +530,87 @@ impl RdoNode {
             .push(dest);
     }
 
+    /// Returns the first non-withdrawn locally owned `Organization` destination, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading the local snapshot or parsing its IRI fails.
+    pub fn local_organization(&self) -> Result<Option<Destination>> {
+        let snap = self.snapshot()?;
+        for obj in snap.local_twin.objects {
+            if !obj.withdrawn && obj.type_iri == TYPE_ORGANIZATION {
+                return Ok(Some(parse_object_iri(&obj.iri)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Updates a locally owned `r3akt-core` entity via a signed successor revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object is unknown, not an entity, withdrawn, fails validation,
+    /// or is rejected by policy.
+    pub async fn update_entity(
+        &self,
+        object_dest: Destination,
+        updates: EntityUpdate,
+    ) -> Result<Digest> {
+        let owner = self
+            .owners
+            .owner(&object_dest)
+            .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+        if self.is_local_relationship(&object_dest) {
+            return Err(AdapterError::Validation("object is not an entity".into()));
+        }
+        let policy = self.policy.clone();
+        let initiator = self.twin_public;
+        let keys = self.keys.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut guard = owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let head = guard.head().clone();
+            if head.relation().is_some() {
+                return Err(AdapterError::Validation("object is not an entity".into()));
+            }
+            if head.is_withdrawal() {
+                return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
+            }
+            let raw_body = head
+                .body
+                .as_ref()
+                .ok_or_else(|| AdapterError::Withdrawn(object_iri(&object_dest)))?;
+            let mut body = EntityBody::from_cbor_map(raw_body)?;
+            let name_changed = apply_entity_update(&mut body, updates)?;
+            let cbor_body = body.to_cbor_map()?;
+            let now = system_clock();
+            let req = Request::propose(
+                random_request_id(),
+                object_dest,
+                head.id,
+                cbor_body,
+                now + 120,
+            );
+            let encoded = guard
+                .handle(Some(&initiator), &object_dest, &req.encode(), now, &*policy)
+                .ok_or_else(|| AdapterError::Validation("owner dropped local propose".into()))?;
+            let result = OpResult::decode(&encoded)?;
+            if result.status != Status::Applied {
+                return Err(AdapterError::OpStatus(result.status));
+            }
+            cache_entity_meta(&keys, &object_dest, &body)?;
+            if name_changed {
+                keys.update_object_label(&object_dest, &body.name)?;
+            }
+            result
+                .version
+                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
+        })
+        .await?
+    }
+
     /// Updates the `asset_status` of a locally owned `Asset` via a signed successor revision.
     ///
     /// # Errors
@@ -528,47 +621,14 @@ impl RdoNode {
         asset_dest: Destination,
         new_status: AssetStatus,
     ) -> Result<Digest> {
-        let owner = self
-            .owners
-            .owner(&asset_dest)
-            .ok_or_else(|| AdapterError::UnknownObject(object_iri(&asset_dest)))?;
-        let policy = self.policy.clone();
-        let initiator = self.twin_public;
-        let keys = self.keys.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let mut guard = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let head = guard.head().clone();
-            let raw_body = head
-                .body
-                .as_ref()
-                .ok_or_else(|| AdapterError::Withdrawn(object_iri(&asset_dest)))?;
-            let mut body = EntityBody::from_cbor_map(raw_body)?;
-            body.asset_status = Some(new_status);
-            let cbor_body = body.to_cbor_map()?;
-            let now = system_clock();
-            let req = Request::propose(
-                random_request_id(),
-                asset_dest,
-                head.id,
-                cbor_body,
-                now + 120,
-            );
-            let encoded = guard
-                .handle(Some(&initiator), &asset_dest, &req.encode(), now, &*policy)
-                .ok_or_else(|| AdapterError::Validation("owner dropped local propose".into()))?;
-            let result = OpResult::decode(&encoded)?;
-            if result.status != Status::Applied {
-                return Err(AdapterError::OpStatus(result.status));
-            }
-            cache_entity_meta(&keys, &asset_dest, &body)?;
-            result
-                .version
-                .ok_or_else(|| AdapterError::Validation("applied result missing version".into()))
-        })
-        .await?
+        self.update_entity(
+            asset_dest,
+            EntityUpdate {
+                asset_status: Some(new_status.as_str().to_owned()),
+                ..EntityUpdate::default()
+            },
+        )
+        .await
     }
 
     /// Issues a terminal `Request::withdraw` on a locally owned object.
@@ -1077,6 +1137,79 @@ impl RdoNode {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(twin, online);
     }
+}
+
+fn apply_entity_update(body: &mut EntityBody, updates: EntityUpdate) -> Result<bool> {
+    let mut name_changed = false;
+    if let Some(name) = updates.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation("name must not be empty".into()));
+        }
+        name_changed = trimmed != body.name;
+        trimmed.clone_into(&mut body.name);
+    }
+    if let Some(description) = updates.description {
+        body.description = description
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(asset_type) = updates.asset_type {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "asset_type is only valid for Asset".into(),
+            ));
+        }
+        let trimmed = asset_type.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation(
+                "asset_type must not be empty".into(),
+            ));
+        }
+        body.asset_type = Some(trimmed.to_owned());
+    }
+    if let Some(asset_status) = updates.asset_status {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "asset_status is only valid for Asset".into(),
+            ));
+        }
+        let parsed = asset_status.trim().parse::<AssetStatus>()?;
+        body.asset_status = Some(parsed);
+    }
+    if let Some(quantity) = updates.quantity {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "quantity is only valid for Asset".into(),
+            ));
+        }
+        body.quantity = quantity
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(unit) = updates.unit {
+        if body.type_iri != TYPE_ASSET {
+            return Err(AdapterError::Validation(
+                "unit is only valid for Asset".into(),
+            ));
+        }
+        body.unit = unit.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+    if let Some(mission_status) = updates.mission_status {
+        if body.type_iri != TYPE_MISSION {
+            return Err(AdapterError::Validation(
+                "mission_status is only valid for Mission".into(),
+            ));
+        }
+        let trimmed = mission_status.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Validation(
+                "mission_status must not be empty".into(),
+            ));
+        }
+        body.mission_status = Some(trimmed.to_owned());
+    }
+    Ok(name_changed)
 }
 
 fn cache_entity_meta(keys: &KeyStore, dest: &Destination, body: &EntityBody) -> Result<()> {
