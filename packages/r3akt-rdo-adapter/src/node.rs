@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Bound;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ use rns_transport::transport::{
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::changelog::{CHANGELOG_FILE, ChangeEvent, ChangeLog, ChangeLogEntry};
 use crate::codec::{
     AssetStatus, EntityBody, TYPE_ASSET, TYPE_MISSION, TYPE_ORGANIZATION,
     assigned_asset_relationship, object_iri, owned_by_relationship, twin_iri,
@@ -138,6 +139,8 @@ pub struct ClosedFabricPolicy {
     local_owner: PublicIdentity,
     peers: RwLock<BTreeSet<[u8; 64]>>,
     rejected_writes: AtomicU64,
+    changelog: Option<Arc<ChangeLog>>,
+    store: Option<Arc<SqliteStore>>,
 }
 
 impl ClosedFabricPolicy {
@@ -156,7 +159,19 @@ impl ClosedFabricPolicy {
             local_owner,
             peers: RwLock::new(set),
             rejected_writes: AtomicU64::new(0),
+            changelog: None,
+            store: None,
         }
+    }
+
+    pub(crate) fn with_rejection_log(
+        mut self,
+        changelog: Arc<ChangeLog>,
+        store: Arc<SqliteStore>,
+    ) -> Self {
+        self.changelog = Some(changelog);
+        self.store = Some(store);
+        self
     }
 
     /// Adds a peer Twin public identity to the closed Fabric network.
@@ -179,6 +194,28 @@ impl ClosedFabricPolicy {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&who.0)
     }
+
+    fn head_revision(&self, object: &Destination) -> Option<Digest> {
+        let store = self.store.as_ref()?;
+        let bytes = RecordStore::record(&**store, object).ok().flatten()?;
+        Record::accept(&bytes, object).ok().map(|r| r.revision().id)
+    }
+
+    fn record_rejection(&self, op: &str, initiator: &PublicIdentity, object: &Destination) {
+        if let Some(changelog) = &self.changelog {
+            let head = self.head_revision(object);
+            let initiator_iri = twin_iri(&initiator.hash());
+            changelog.record_or_warn(
+                ChangeEvent::RequestRejected,
+                object,
+                head,
+                None,
+                Some(format!(
+                    "{op} rejected: NOT_AUTHORIZED from {initiator_iri}"
+                )),
+            );
+        }
+    }
 }
 
 impl Policy for ClosedFabricPolicy {
@@ -186,18 +223,20 @@ impl Policy for ClosedFabricPolicy {
         self.is_member(initiator)
     }
 
-    fn may_propose(&self, initiator: &PublicIdentity, _object: &Destination) -> bool {
+    fn may_propose(&self, initiator: &PublicIdentity, object: &Destination) -> bool {
         let allowed = *initiator == self.local_owner;
         if !allowed {
             self.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            self.record_rejection("propose", initiator, object);
         }
         allowed
     }
 
-    fn may_withdraw(&self, initiator: &PublicIdentity, _object: &Destination) -> bool {
+    fn may_withdraw(&self, initiator: &PublicIdentity, object: &Destination) -> bool {
         let allowed = *initiator == self.local_owner;
         if !allowed {
             self.rejected_writes.fetch_add(1, Ordering::Relaxed);
+            self.record_rejection("withdraw", initiator, object);
         }
         allowed
     }
@@ -243,6 +282,7 @@ struct NodeSync {
     timeout: Duration,
     keys: Arc<KeyStore>,
     store: Arc<SqliteStore>,
+    changelog: Arc<ChangeLog>,
     transport: Arc<Transport>,
     /// Announced since the last refresh.
     fresh: Arc<StdMutex<BTreeSet<Destination>>>,
@@ -440,6 +480,49 @@ impl NodeSync {
         Ok(())
     }
 
+    fn keep_fetched_record(&self, dest: Destination, record: &Record) -> Result<bool> {
+        let owner_twin = record.statement().map(|s| s.twin().hash());
+        let known = RecordStore::record(&*self.store, &dest)?;
+        let encoded = record.encode();
+        if known.as_deref() != Some(&encoded[..]) {
+            let prev_rev = known
+                .as_deref()
+                .and_then(|bytes| Record::accept(bytes, &dest).ok())
+                .map(|r| r.revision().id);
+            let terms = rdo_core::store::Terms {
+                sender: owner_twin.unwrap_or(dest),
+                now: system_clock(),
+                scope: rdo_core::store::Scope::Any,
+                limits: REPLICA_LIMITS,
+            };
+            if self
+                .store
+                .keep(std::slice::from_ref(record), &terms)?
+                .first()
+                != Some(&true)
+            {
+                return Ok(false);
+            }
+            self.cache_record_metadata(&dest, record)?;
+            let new_rev = record.revision().id;
+            if prev_rev != Some(new_rev) {
+                let detail = if record.revision().is_withdrawal() {
+                    "withdrawn"
+                } else {
+                    "verified"
+                };
+                self.changelog.record_or_warn(
+                    ChangeEvent::RevisionVerified,
+                    &dest,
+                    prev_rev,
+                    Some(new_rev),
+                    Some(detail.to_owned()),
+                );
+            }
+        }
+        Ok(true)
+    }
+
     fn store_fetched(
         &self,
         items: Vec<(Destination, Outcome)>,
@@ -453,19 +536,9 @@ impl NodeSync {
                 continue;
             };
             let owner_twin = record.statement().map(|s| s.twin().hash());
-            let known = RecordStore::record(&*self.store, &dest)?;
-            if known.as_deref() != Some(&record.encode()[..]) {
-                let terms = rdo_core::store::Terms {
-                    sender: owner_twin.unwrap_or(dest),
-                    now: system_clock(),
-                    scope: rdo_core::store::Scope::Any,
-                    limits: REPLICA_LIMITS,
-                };
-                if self.store.keep(&[(*record).clone()], &terms)?.first() != Some(&true) {
-                    report.failed += 1;
-                    continue;
-                }
-                self.cache_record_metadata(&dest, &record)?;
+            if !self.keep_fetched_record(dest, &record)? {
+                report.failed += 1;
+                continue;
             }
             report.fetched += 1;
             if record.revision().is_withdrawal() {
@@ -511,6 +584,7 @@ impl RdoNode {
         std::fs::create_dir_all(&config.data_dir)?;
         let keys_path = config.data_dir.join("keys.db");
         let rdo_path = config.data_dir.join("rdo.db");
+        let changelog_path = config.data_dir.join(CHANGELOG_FILE);
 
         let keys = Arc::new(KeyStore::open_or_create(&keys_path, &config.label)?);
         let store = Arc::new(SqliteStore::open(&rdo_path)?);
@@ -523,8 +597,12 @@ impl RdoNode {
         let twin_public = twin_signing.public();
         let twin_id = keys.twin_id();
         let label = keys.twin_label().to_owned();
+        let changelog = Arc::new(ChangeLog::open(&changelog_path, twin_id, &label)?);
 
-        let policy = Arc::new(ClosedFabricPolicy::new(twin_public, config.peers));
+        let policy = Arc::new(
+            ClosedFabricPolicy::new(twin_public, config.peers)
+                .with_rejection_log(changelog.clone(), store.clone()),
+        );
         // Client-only: transport forwarding is always disabled (never hosts a relay).
         let transport = Arc::new(Transport::new(TransportConfig::new(
             &label,
@@ -568,6 +646,7 @@ impl RdoNode {
             timeout: config.timeout,
             keys,
             store,
+            changelog,
             transport,
             fresh: Arc::new(StdMutex::new(BTreeSet::new())),
             announce_notify: Arc::new(Notify::new()),
@@ -649,6 +728,21 @@ impl RdoNode {
     #[must_use]
     pub fn lazy_destination_stats(&self) -> LazyDestinationStats {
         self.sync.transport.lazy_destination_stats()
+    }
+
+    /// Returns the filesystem path of this node's append-only `changelog.jsonl`.
+    #[must_use]
+    pub fn change_log_path(&self) -> &Path {
+        self.sync.changelog.path()
+    }
+
+    /// Reads all persisted entries from this node's `changelog.jsonl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or contains malformed JSON.
+    pub fn read_change_log(&self) -> Result<Vec<ChangeLogEntry>> {
+        ChangeLog::read_all(self.sync.changelog.path())
     }
 
     /// Returns a handle to the backing [`SqliteStore`].
@@ -891,6 +985,8 @@ impl RdoNode {
         let policy = self.policy.clone();
         let initiator = self.twin_public;
         let keys = self.sync.keys.clone();
+        let changelog = self.sync.changelog.clone();
+        let update_detail = format_entity_update_detail(&updates);
 
         let (version, obj_priv) = tokio::task::spawn_blocking(move || {
             let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
@@ -898,6 +994,7 @@ impl RdoNode {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let head = guard.head().clone();
+            let prev_head_id = head.id;
             if head.relation().is_some() {
                 return Err(AdapterError::Validation("object is not an entity".into()));
             }
@@ -915,7 +1012,7 @@ impl RdoNode {
             let req = Request::propose(
                 random_request_id(),
                 object_dest,
-                head.id,
+                prev_head_id,
                 cbor_body,
                 now + 120,
             );
@@ -937,6 +1034,13 @@ impl RdoNode {
             let obj_priv = keys
                 .load_object_private_identity(&object_dest)?
                 .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+            changelog.record_or_warn(
+                ChangeEvent::ChangeMade,
+                &object_dest,
+                Some(prev_head_id),
+                Some(version),
+                Some(update_detail),
+            );
             Ok((version, obj_priv))
         })
         .await??;
@@ -985,6 +1089,7 @@ impl RdoNode {
         let history_window = self.history_window;
         let policy = self.policy.clone();
         let initiator = self.twin_public;
+        let changelog = self.sync.changelog.clone();
 
         let (version, is_rel, obj_priv) = tokio::task::spawn_blocking(move || {
             let owner = open_local_owner(&owners, &store, &keys, history_window, &object_dest)?;
@@ -992,12 +1097,13 @@ impl RdoNode {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let head = guard.head().clone();
+            let prev_head_id = head.id;
             if head.is_withdrawal() {
                 return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
             }
             let is_rel = head.relation().is_some();
             let now = system_clock();
-            let req = Request::withdraw(random_request_id(), object_dest, head.id, now + 120);
+            let req = Request::withdraw(random_request_id(), object_dest, prev_head_id, now + 120);
             let encoded = guard
                 .handle(Some(&initiator), &object_dest, &req.encode(), now, &*policy)
                 .ok_or_else(|| AdapterError::Validation("owner dropped local withdraw".into()))?;
@@ -1012,6 +1118,13 @@ impl RdoNode {
             let obj_priv = keys
                 .load_object_private_identity(&object_dest)?
                 .ok_or_else(|| AdapterError::UnknownObject(object_iri(&object_dest)))?;
+            changelog.record_or_warn(
+                ChangeEvent::ChangeMade,
+                &object_dest,
+                Some(prev_head_id),
+                Some(version),
+                Some("withdraw".to_owned()),
+            );
             Ok((version, is_rel, obj_priv))
         })
         .await??;
@@ -1092,15 +1205,7 @@ impl RdoNode {
         for (item_dest, outcome) in items {
             if let Outcome::Record(record) = outcome {
                 let owner_twin = record.statement().map(|s| s.twin().hash());
-                let sender = owner_twin.unwrap_or(item_dest);
-                let terms = rdo_core::store::Terms {
-                    sender,
-                    now: system_clock(),
-                    scope: rdo_core::store::Scope::Any,
-                    limits: REPLICA_LIMITS,
-                };
-                if self.sync.store.keep(&[(*record).clone()], &terms)?.first() == Some(&true) {
-                    self.sync.cache_record_metadata(&item_dest, &record)?;
+                if self.sync.keep_fetched_record(item_dest, &record)? {
                     if let Some(twin) = owner_twin {
                         self.sync.set_peer_online(twin, true);
                     }
@@ -1129,7 +1234,17 @@ impl RdoNode {
             body,
             system_clock() + 120,
         );
-        self.send_remote_request(object_dest, &req).await
+        let result = self.send_remote_request(object_dest, &req).await?;
+        if result.status != Status::Applied {
+            self.sync.changelog.record_or_warn(
+                ChangeEvent::RequestRejected,
+                &object_dest,
+                Some(expected),
+                None,
+                Some(format!("remote propose rejected: {:?}", result.status)),
+            );
+        }
+        Ok(result)
     }
 
     /// Applies an [`EntityUpdate`] patch to a replicated foreign entity and forwards the
@@ -1176,13 +1291,24 @@ impl RdoNode {
         if head.is_withdrawal() {
             return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
         }
+        let expected = head.id;
         let req = Request::withdraw(
             random_request_id(),
             object_dest,
-            head.id,
+            expected,
             system_clock() + 120,
         );
-        self.send_remote_request(object_dest, &req).await
+        let result = self.send_remote_request(object_dest, &req).await?;
+        if result.status != Status::Applied {
+            self.sync.changelog.record_or_warn(
+                ChangeEvent::RequestRejected,
+                &object_dest,
+                Some(expected),
+                None,
+                Some(format!("remote withdraw rejected: {:?}", result.status)),
+            );
+        }
+        Ok(result)
     }
 
     /// Fetches the current head of every discovered foreign object via `RecordFetch`,
@@ -1507,11 +1633,19 @@ impl RdoNode {
                 .create_object_key(&type_iri, label, false, system_clock())?;
         let obj_signer = SigningIdentity::from_private_bytes(&obj_priv.to_private_key_bytes());
         let genesis = Revision::sign(&obj_signer, dest, None, &type_iri, cbor_body)?;
+        let genesis_id = genesis.id;
         let statement = OwnerStatement::issue(&obj_signer, &self.twin_signing, system_clock());
         let mut owner = Owner::create_object(obj_signer, vec![genesis], self.sync.store.clone())?;
         owner.set_statement(Some(statement))?;
         drop(owner);
         cache_entity_meta(&self.sync.keys, &dest, &body)?;
+        self.sync.changelog.record_or_warn(
+            ChangeEvent::ChangeMade,
+            &dest,
+            None,
+            Some(genesis_id),
+            Some(format_entity_create_detail(&body)),
+        );
         self.announce_ephemeral(&obj_priv).await;
         Ok(dest)
     }
@@ -1531,6 +1665,7 @@ impl RdoNode {
                 .create_object_key(RELATIONSHIP, label, true, system_clock())?;
         let obj_signer = SigningIdentity::from_private_bytes(&obj_priv.to_private_key_bytes());
         let genesis = Revision::sign(&obj_signer, dest, None, RELATIONSHIP, rel.into_body())?;
+        let genesis_id = genesis.id;
         let statement = OwnerStatement::issue(&obj_signer, &self.twin_signing, system_clock());
         let mut owner = Owner::create_object(obj_signer, vec![genesis], self.sync.store.clone())?;
         owner.set_statement(Some(statement))?;
@@ -1540,6 +1675,13 @@ impl RdoNode {
             ..meta
         };
         self.sync.keys.save_relationship_meta(&dest, &meta)?;
+        self.sync.changelog.record_or_warn(
+            ChangeEvent::ChangeMade,
+            &dest,
+            None,
+            Some(genesis_id),
+            Some(format!("create relationship {label}")),
+        );
         self.announce_ephemeral(&obj_priv).await;
         self.enqueue_outbox(dest);
         Ok(dest)
@@ -1639,6 +1781,67 @@ impl RdoNode {
             return Ok(true);
         }
         Ok(self.sync.keys.load_relationship_meta(dest)?.is_some())
+    }
+}
+
+fn format_entity_create_detail(body: &EntityBody) -> String {
+    if body.type_iri == TYPE_ASSET {
+        match body.asset_status {
+            Some(status) => format!("create asset {} ({})", body.name, status.as_str()),
+            None => format!("create asset {}", body.name),
+        }
+    } else if body.type_iri == TYPE_MISSION {
+        match &body.mission_status {
+            Some(status) => format!("create mission {} ({status})", body.name),
+            None => format!("create mission {}", body.name),
+        }
+    } else if body.type_iri == TYPE_ORGANIZATION {
+        format!("create organization {}", body.name)
+    } else {
+        format!("create {} {}", body.type_iri, body.name)
+    }
+}
+
+fn format_entity_update_detail(updates: &EntityUpdate) -> String {
+    let mut parts = Vec::new();
+    if let Some(name) = &updates.name {
+        parts.push(format!("name={}", name.trim()));
+    }
+    if let Some(description) = &updates.description {
+        match description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(desc) => parts.push(format!("description={desc}")),
+            None => parts.push("description=cleared".to_owned()),
+        }
+    }
+    if let Some(asset_type) = &updates.asset_type {
+        parts.push(format!("asset_type={}", asset_type.trim()));
+    }
+    if let Some(asset_status) = &updates.asset_status {
+        parts.push(format!("asset_status={}", asset_status.trim()));
+    }
+    if let Some(quantity) = &updates.quantity {
+        match quantity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(qty) => parts.push(format!("quantity={qty}")),
+            None => parts.push("quantity=cleared".to_owned()),
+        }
+    }
+    if let Some(unit) = &updates.unit {
+        match unit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => parts.push(format!("unit={u}")),
+            None => parts.push("unit=cleared".to_owned()),
+        }
+    }
+    if let Some(mission_status) = &updates.mission_status {
+        parts.push(format!("mission_status={}", mission_status.trim()));
+    }
+    if parts.is_empty() {
+        "update entity".to_owned()
+    } else {
+        format!("update {}", parts.join(", "))
     }
 }
 
@@ -1781,6 +1984,7 @@ fn spawn_node_services(
         announce_rx,
         sync.store.clone(),
         sync.keys.clone(),
+        sync.changelog.clone(),
         sync.discovered.clone(),
         sync.fresh.clone(),
         sync.announce_notify.clone(),
@@ -1825,6 +2029,7 @@ fn spawn_announce_listener(
     mut rx: broadcast::Receiver<rns_transport::transport::AnnounceEvent>,
     store: Arc<SqliteStore>,
     keys: Arc<KeyStore>,
+    changelog: Arc<ChangeLog>,
     discovered: Arc<StdMutex<BTreeSet<Destination>>>,
     fresh: Arc<StdMutex<BTreeSet<Destination>>>,
     announce_notify: Arc<Notify>,
@@ -1865,6 +2070,20 @@ fn spawn_announce_listener(
             if inserted && let Err(err) = keys.record_discovered(&object_addr, system_clock()) {
                 log::warn!("r3akt-rdo: failed to persist discovered object: {err}");
             }
+            changelog.record_or_warn(
+                ChangeEvent::AnnounceHeard,
+                &object_addr,
+                None,
+                None,
+                Some(
+                    if inserted {
+                        "initial announce"
+                    } else {
+                        "repeated announce"
+                    }
+                    .to_owned(),
+                ),
+            );
             announce_notify.notify_one();
         }
     })

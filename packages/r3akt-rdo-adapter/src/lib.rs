@@ -1,18 +1,22 @@
 //! R3AKT adapter for Fabric RDO (binding v2).
 //!
 //! Provides:
+//! - [`changelog`]: append-only JSON Lines change log persisted per twin
 //! - [`codec`]: `r3akt-core` ontology IRIs, deterministic CBOR body validation, and typed relationship builders
 //! - [`config`]: single-twin JSON configuration file loading and loopback/peer validation
 //! - [`keys`]: dedicated `SQLite` persistence for Twin and per-object private keys
 //! - [`node`]: [`RdoNode`] wrapping `OwnerService`, `RecordService`, `ReferenceService`, and `Outbox`
 //! - [`snapshot`]: JSON contract for Dafrion Studio's multi-twin snapshot endpoint
 
+pub mod changelog;
 pub mod codec;
 pub mod config;
 pub mod error;
 pub mod keys;
 pub mod node;
 pub mod snapshot;
+
+pub use changelog::{CHANGELOG_FILE, ChangeEvent, ChangeLog, ChangeLogEntry};
 
 pub use codec::{
     AssetStatus, EntityBody, ONTOLOGY_BASE, ROLE_ASSET, ROLE_MISSION_OR_ASSIGNMENT,
