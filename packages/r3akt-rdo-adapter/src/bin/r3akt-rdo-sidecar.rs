@@ -16,7 +16,7 @@ use r3akt_rdo_adapter::{
     twin_iri, validate_loopback_listen,
 };
 use rand_core::OsRng;
-use rdo_core::{Destination, PublicIdentity};
+use rdo_core::{Destination, OpResult, PublicIdentity, Status};
 use rns_transport::identity::PrivateIdentity;
 use rns_transport::iface::InterfaceSharedConfig;
 use rns_transport::iface::tcp_server::TcpServer;
@@ -479,6 +479,84 @@ fn error_status(err: &AdapterError) -> &'static str {
     }
 }
 
+fn remote_error_status(err: &AdapterError) -> &'static str {
+    match err {
+        AdapterError::Rdo(_) => "502 Bad Gateway",
+        _ => error_status(err),
+    }
+}
+
+fn rdo_status_name(status: Status) -> &'static str {
+    match status {
+        Status::Applied => "APPLIED",
+        Status::Rejected => "REJECTED",
+        Status::Pending => "PENDING",
+        Status::Stale => "STALE",
+        Status::NotAuthorized => "NOT_AUTHORIZED",
+        Status::NotFound => "NOT_FOUND",
+        Status::Error => "ERROR",
+    }
+}
+
+fn remote_op_response(dest: &Destination, result: &OpResult) -> (&'static str, String) {
+    let status_name = rdo_status_name(result.status);
+    match result.status {
+        Status::Applied => {
+            let mut response = serde_json::json!({
+                "iri": object_iri(dest),
+                "status": status_name,
+            });
+            if let Some(version) = result.version {
+                response["version"] = serde_json::Value::String(hex::encode(version));
+            }
+            ("200 OK", response.to_string())
+        }
+        Status::Pending => {
+            let response = serde_json::json!({
+                "iri": object_iri(dest),
+                "status": status_name,
+            });
+            ("202 Accepted", response.to_string())
+        }
+        Status::NotAuthorized => (
+            "403 Forbidden",
+            serde_json::json!({
+                "error": format!("owner rejected request: {status_name}"),
+                "status": status_name,
+                "iri": object_iri(dest),
+            })
+            .to_string(),
+        ),
+        Status::NotFound => (
+            "404 Not Found",
+            serde_json::json!({
+                "error": format!("owner rejected request: {status_name}"),
+                "status": status_name,
+                "iri": object_iri(dest),
+            })
+            .to_string(),
+        ),
+        Status::Stale | Status::Rejected => (
+            "409 Conflict",
+            serde_json::json!({
+                "error": format!("owner rejected request: {status_name}"),
+                "status": status_name,
+                "iri": object_iri(dest),
+            })
+            .to_string(),
+        ),
+        Status::Error => (
+            "502 Bad Gateway",
+            serde_json::json!({
+                "error": format!("owner rejected request: {status_name}"),
+                "status": status_name,
+                "iri": object_iri(dest),
+            })
+            .to_string(),
+        ),
+    }
+}
+
 fn spawn_background_outbox_delivery(
     node: Arc<RdoNode>,
     rel_dest: Destination,
@@ -714,10 +792,10 @@ async fn handle_update_object(node: Arc<RdoNode>, body: &[u8]) -> (&'static str,
 
     if !node.is_owned_locally(&dest) {
         if is_known_foreign_object(&node, &dest) {
-            return (
-                "403 Forbidden",
-                json_error("cannot modify an object owned by another Twin"),
-            );
+            return match node.propose_entity_update_remote(dest, updates).await {
+                Ok(result) => remote_op_response(&dest, &result),
+                Err(err) => (remote_error_status(&err), json_error(&err.to_string())),
+            };
         }
         return ("404 Not Found", json_error("unknown object"));
     }
@@ -756,10 +834,10 @@ async fn handle_withdraw_object(node: Arc<RdoNode>, body: &[u8]) -> (&'static st
 
     if !node.is_owned_locally(&dest) {
         if is_known_foreign_object(&node, &dest) {
-            return (
-                "403 Forbidden",
-                json_error("cannot withdraw an object owned by another Twin"),
-            );
+            return match node.withdraw_remote(dest).await {
+                Ok(result) => remote_op_response(&dest, &result),
+                Err(err) => (remote_error_status(&err), json_error(&err.to_string())),
+            };
         }
         return ("404 Not Found", json_error("unknown object"));
     }
@@ -842,10 +920,10 @@ async fn handle_withdraw_relationship(node: Arc<RdoNode>, body: &[u8]) -> (&'sta
 
     if !node.is_owned_locally(&rel_dest) {
         if is_known_foreign_object(&node, &rel_dest) {
-            return (
-                "403 Forbidden",
-                json_error("cannot withdraw a relationship owned by another Twin"),
-            );
+            return match node.withdraw_remote(rel_dest).await {
+                Ok(result) => remote_op_response(&rel_dest, &result),
+                Err(err) => (remote_error_status(&err), json_error(&err.to_string())),
+            };
         }
         return ("404 Not Found", json_error("unknown relationship"));
     }
@@ -1824,25 +1902,75 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn object_validation_methods_and_sovereignty_guards() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let foreign_asset = [0x88u8; 16];
-        let foreign_iri = object_iri(&foreign_asset);
-        {
-            let ks = r3akt_rdo_adapter::KeyStore::open_or_create(
-                dir.path().join("keys.db"),
-                "Incident Command",
-            )
-            .expect("open keys db");
-            ks.record_discovered(&foreign_asset, 1)
-                .expect("record foreign discovered");
-        }
+    async fn setup_replicated_foreign_tanker(
+        dir: &Path,
+        hub: &str,
+    ) -> (RdoNode, Arc<RdoNode>, Destination, rdo_core::Digest) {
+        let make_cfg = |label: &str, name: &str| {
+            let mut cfg = RdoNodeConfig::new(label, dir.join(name));
+            cfg.hub_addr = Some(hub.to_owned());
+            cfg.timeout = Duration::from_secs(10);
+            cfg.fetch_on_announce = true;
+            cfg
+        };
+        let owner = RdoNode::start(make_cfg("Forestry Dept", "owner"))
+            .await
+            .expect("start owner");
         let node = Arc::new(
-            RdoNode::start(RdoNodeConfig::new("Incident Command", dir.path()))
+            RdoNode::start(make_cfg("Incident Command", "observer"))
                 .await
                 .expect("start node"),
         );
+        owner
+            .allow_peer(node.twin_public_identity(), Some(node.label()))
+            .expect("owner allow observer");
+        node.allow_peer(owner.twin_public_identity(), Some(owner.label()))
+            .expect("observer allow owner");
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let (tanker, _) = owner
+            .publish_asset(
+                "Water Tanker #1",
+                Some("5000L fire water tanker".into()),
+                "water_tanker",
+                AssetStatus::Available,
+                Some("5000".into()),
+                Some("liters".into()),
+                None,
+            )
+            .await
+            .expect("publish tanker");
+        let rev_before = owner
+            .record(&tanker)
+            .expect("owner read tanker")
+            .expect("tanker exists")
+            .revision()
+            .id;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while node
+            .record(&tanker)
+            .expect("observer read tanker")
+            .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for observer to replicate {}",
+                object_iri(&tanker)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (owner, node, tanker, rev_before)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn object_validation_methods_and_sovereignty_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_relay, hub) = start_relay().await.expect("start relay");
+        let (owner, node, tanker, rev_before) =
+            setup_replicated_foreign_tanker(dir.path(), &hub).await;
+        let foreign_iri = object_iri(&tanker);
         let state = AppState::new(Source::Single(Arc::clone(&node)));
 
         for path in [
@@ -1868,40 +1996,63 @@ mod tests {
         }
 
         let unknown_iri = object_iri(&[0x77u8; 16]);
-        let (status, _) = post_json(
-            &state,
-            "/v1/rdo/objects/update",
-            serde_json::json!({ "iri": unknown_iri, "properties": { "name": "X" } }),
-        )
-        .await;
-        assert_eq!(status, "HTTP/1.1 404 Not Found");
-        let (status, _) = post_json(
-            &state,
-            "/v1/rdo/objects/withdraw",
-            serde_json::json!({ "iri": unknown_iri }),
-        )
-        .await;
-        assert_eq!(status, "HTTP/1.1 404 Not Found");
+        for (path, payload) in [
+            (
+                "/v1/rdo/objects/update",
+                serde_json::json!({ "iri": unknown_iri, "properties": { "name": "X" } }),
+            ),
+            (
+                "/v1/rdo/objects/withdraw",
+                serde_json::json!({ "iri": unknown_iri }),
+            ),
+        ] {
+            let (status, _) = post_json(&state, path, payload).await;
+            assert_eq!(status, "HTTP/1.1 404 Not Found");
+        }
 
-        let (status, _) = post_json(
-            &state,
-            "/v1/rdo/objects/update",
-            serde_json::json!({ "iri": foreign_iri, "properties": { "name": "Hijack" } }),
-        )
-        .await;
-        assert_eq!(status, "HTTP/1.1 403 Forbidden");
-        let (status, _) = post_json(
-            &state,
-            "/v1/rdo/objects/withdraw",
-            serde_json::json!({ "iri": foreign_iri }),
-        )
-        .await;
-        assert_eq!(status, "HTTP/1.1 403 Forbidden");
+        let rejected_before = owner.rejected_writes_count();
+        for (i, (path, payload)) in [
+            (
+                "/v1/rdo/objects/update",
+                serde_json::json!({ "iri": foreign_iri, "properties": { "asset_status": "LOST" } }),
+            ),
+            (
+                "/v1/rdo/objects/withdraw",
+                serde_json::json!({ "iri": foreign_iri }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, body) = post_json(&state, path, payload).await;
+            assert_eq!(status, "HTTP/1.1 403 Forbidden", "unexpected: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(json["status"], "NOT_AUTHORIZED");
+            assert_eq!(json["iri"], foreign_iri);
+            assert_eq!(
+                owner.rejected_writes_count(),
+                rejected_before + u64::try_from(i + 1).expect("small count")
+            );
+        }
+
+        let owner_after = owner
+            .record(&tanker)
+            .expect("owner read tanker after")
+            .expect("tanker still exists");
+        assert_eq!(owner_after.revision().id, rev_before);
+        assert!(!owner_after.revision().is_withdrawal());
+        let owner_snap = owner
+            .object_snapshot(&tanker)
+            .expect("owner snapshot")
+            .expect("tanker snapshot");
+        assert_eq!(owner_snap.properties["asset_status"], "AVAILABLE");
+        assert!(!owner_snap.withdrawn);
 
         drop(state);
         if let Ok(n) = Arc::try_unwrap(node) {
             n.stop().await;
         }
+        owner.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
