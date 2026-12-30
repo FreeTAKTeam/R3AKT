@@ -7,7 +7,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rdo_core::batch::Outcome;
 use rdo_core::cbor::Value;
@@ -50,6 +50,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Minimum interval between consecutive announces from one node so stock
 /// Reticulum 1.5.2 relays do not trigger their 3.0 Hz new-interface burst hold.
 const MIN_ANNOUNCE_INTERVAL: Duration = Duration::from_millis(600);
+/// Extra margin past a Unix second boundary so Reticulum's 1-second `random_blob`
+/// timebase strictly advances before the next announce for the same destination.
+const ANNOUNCE_SECOND_GUARD: Duration = Duration::from_millis(20);
 /// Short coalescing window after a foreign `rdo.object` announce before fetching.
 const ANNOUNCE_FETCH_DEBOUNCE: Duration = Duration::from_millis(50);
 /// Brief pause after TCP connect/reconnect before re-announcing or refreshing.
@@ -310,6 +313,31 @@ pub struct EntityUpdate {
     pub mission_status: Option<String>,
 }
 
+/// Per-node and per-destination announce pacing state.
+///
+/// Reticulum encodes each announce's `random_blob` timestamp at 1-second Unix
+/// resolution and relays drop subsequent announces for the same destination
+/// when `announce_emitted == path_emitted` (`should_replace_path_with_policy`).
+/// Recording the last emitted Unix second per destination ensures consecutive
+/// announces for the same object land in strictly increasing seconds.
+#[derive(Default)]
+struct AnnouncePacer {
+    last_at: Option<Instant>,
+    /// Bounded to entries within the trailing 2 seconds (pruned on every announce).
+    last_sec_by_dest: HashMap<Destination, u64>,
+}
+
+fn duration_until_next_unix_second() -> Duration {
+    let subsec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(Duration::ZERO, |elapsed| {
+            Duration::from_nanos(u64::from(elapsed.subsec_nanos()))
+        });
+    Duration::from_secs(1)
+        .saturating_sub(subsec)
+        .saturating_add(ANNOUNCE_SECOND_GUARD)
+}
+
 /// Shared synchronization, announce, and replica-refresh state used by [`RdoNode`]
 /// and its background sync/reconnect tasks.
 struct NodeSync {
@@ -329,8 +357,9 @@ struct NodeSync {
     last_refreshed: StdMutex<Option<Destination>>,
     /// Serializes concurrent `refresh_objects` calls across manual and background tasks.
     refresh_lock: Mutex<()>,
-    /// Enforces minimum spacing between consecutive announces from this node.
-    last_announce: Mutex<Option<Instant>>,
+    /// Enforces minimum spacing between consecutive announces from this node and
+    /// strictly increasing Unix seconds per destination.
+    announce_pacer: Mutex<AnnouncePacer>,
     peer_online: StdMutex<BTreeMap<Destination, bool>>,
     online_changes: AtomicU64,
 }
@@ -405,15 +434,39 @@ impl NodeSync {
         &self,
         destination: &Arc<Mutex<rns_transport::destination::SingleInputDestination>>,
     ) {
-        let mut last = self.last_announce.lock().await;
-        if let Some(prev) = *last {
+        let dest: Option<Destination> = destination
+            .lock()
+            .await
+            .desc
+            .address_hash
+            .as_slice()
+            .try_into()
+            .ok();
+        let mut pacer = self.announce_pacer.lock().await;
+        if let Some(prev) = pacer.last_at {
             let remaining = MIN_ANNOUNCE_INTERVAL.saturating_sub(prev.elapsed());
             if !remaining.is_zero() {
                 tokio::time::sleep(remaining).await;
             }
         }
+        // Reticulum relays compare the 1-second Unix timebase inside `random_blob`
+        // (`announce_emitted > path_emitted`); two announces for the same object in
+        // the same second cause the relay to drop the update silently.
+        if let Some(dest) = dest
+            && let Some(&prev_sec) = pacer.last_sec_by_dest.get(&dest)
+        {
+            while system_clock() <= prev_sec {
+                tokio::time::sleep(duration_until_next_unix_second()).await;
+            }
+        }
         self.transport.send_announce(destination, None).await;
-        *last = Some(Instant::now());
+        let now_sec = system_clock();
+        pacer.last_at = Some(Instant::now());
+        let cutoff = now_sec.saturating_sub(2);
+        pacer.last_sec_by_dest.retain(|_, &mut sec| sec >= cutoff);
+        if let Some(dest) = dest {
+            pacer.last_sec_by_dest.insert(dest, now_sec);
+        }
     }
 
     fn next_refresh_targets(&self) -> Vec<Destination> {
@@ -688,7 +741,7 @@ impl RdoNode {
             discovered: Arc::new(StdMutex::new(discovered_set)),
             last_refreshed: StdMutex::new(None),
             refresh_lock: Mutex::new(()),
-            last_announce: Mutex::new(None),
+            announce_pacer: Mutex::new(AnnouncePacer::default()),
             peer_online: StdMutex::new(BTreeMap::new()),
             online_changes: AtomicU64::new(0),
         });
