@@ -1,37 +1,96 @@
-//! Minimal HTTP/1.1 sidecar serving `/healthz` and `/v1/rdo/snapshot` from an [`RdoNode`].
+//! HTTP/1.1 sidecar serving `/healthz` and `/v1/rdo/snapshot` from an [`RdoNode`].
+//!
+//! Supports `--demo fire-in-the-woods` to boot a local loopback closed-Fabric relay
+//! with three live `RdoNode`s (`org1-forestry`, `org2-sar`, `org3-incident-cmd`) and
+//! interactive demo control endpoints.
 
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use r3akt_rdo_adapter::{RdoNode, RdoNodeConfig};
-use rdo_core::PublicIdentity;
+use r3akt_rdo_adapter::{
+    AdapterError, AssetStatus, RdoNode, RdoNodeConfig, TYPE_ASSIGNED_ASSET, object_iri,
+    parse_object_iri, twin_iri,
+};
+use rand_core::OsRng;
+use rdo_core::{Destination, PublicIdentity};
+use rns_transport::identity::PrivateIdentity;
+use rns_transport::iface::InterfaceSharedConfig;
+use rns_transport::iface::tcp_server::TcpServer;
+use rns_transport::transport::{Transport, TransportConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
+const DEFAULT_DEMO_LISTEN: &str = "127.0.0.1:18490";
+const DEFAULT_DATA_DIR: &str = "./rdo-data";
+const DEMO_NAME: &str = "fire-in-the-woods";
+const DEMO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEMO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const WATER_TANKER_LABEL: &str = "Water Tanker #1";
+const THERMAL_DRONE_LABEL: &str = "Thermal Drone";
+const FIRE_MISSION_LABEL: &str = "Fire in the Woods";
+/// Expected foreign `rdo.object` announces visible to Org 3:
+/// - Org 1: Organization + 2 Assets + 2 `OwnedBy` = 5
+/// - Org 2: Organization + 2 Assets + 2 `OwnedBy` = 5
+const EXPECTED_FOREIGN_OBJECTS: usize = 10;
 
 struct Args {
     listen: String,
-    data_dir: PathBuf,
+    data_dir: Option<PathBuf>,
     label: String,
     hub: Option<String>,
     peers: Vec<PublicIdentity>,
+    demo: bool,
+}
+
+enum AppState {
+    Single(Arc<RdoNode>),
+    Demo(Arc<DemoState>),
+}
+
+struct DemoState {
+    org1: RdoNode,
+    org2: RdoNode,
+    org3: RdoNode,
+    tanker: Destination,
+    drone: Destination,
+    mission: Destination,
+    refresh_lock: Mutex<()>,
+    relay: Transport,
+    temp_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut listen = String::from("127.0.0.1:8090");
-    let mut data_dir = PathBuf::from("./rdo-data");
+    let mut listen: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut label = String::from("r3akt-node");
     let mut hub = None;
     let mut peers = Vec::new();
+    let mut demo = false;
 
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--listen" => listen = iter.next().ok_or("missing value for --listen")?,
+            "--listen" => listen = Some(iter.next().ok_or("missing value for --listen")?),
             "--data-dir" => {
-                data_dir = PathBuf::from(iter.next().ok_or("missing value for --data-dir")?);
+                data_dir = Some(PathBuf::from(
+                    iter.next().ok_or("missing value for --data-dir")?,
+                ));
             }
             "--label" => label = iter.next().ok_or("missing value for --label")?,
             "--hub" => hub = Some(iter.next().ok_or("missing value for --hub")?),
+            "--demo" => {
+                let name = iter.next().ok_or("missing value for --demo")?;
+                if name != DEMO_NAME {
+                    return Err(format!(
+                        "unknown demo scenario '{name}' (expected '{DEMO_NAME}')"
+                    ));
+                }
+                demo = true;
+            }
             "--peer-pub" => {
                 let raw = iter.next().ok_or("missing value for --peer-pub")?;
                 let bytes =
@@ -45,16 +104,128 @@ fn parse_args() -> Result<Args, String> {
         }
     }
 
+    let listen = listen.unwrap_or_else(|| {
+        if demo {
+            String::from(DEFAULT_DEMO_LISTEN)
+        } else {
+            String::from(DEFAULT_LISTEN)
+        }
+    });
+
     Ok(Args {
         listen,
         data_dir,
         label,
         hub,
         peers,
+        demo,
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, node: Arc<RdoNode>) {
+fn json_error(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+fn snapshot_response(node: &RdoNode) -> (&'static str, String) {
+    match node.snapshot() {
+        Ok(snapshot) => match serde_json::to_string(&snapshot) {
+            Ok(json) => ("200 OK", json),
+            Err(err) => (
+                "500 Internal Server Error",
+                json_error(&format!("serialization failed: {err}")),
+            ),
+        },
+        Err(err) => (
+            "500 Internal Server Error",
+            json_error(&format!("snapshot failed: {err}")),
+        ),
+    }
+}
+
+fn find_tanker_state(node: &RdoNode, tanker: &Destination) -> (Option<String>, Option<bool>) {
+    let target_iri = object_iri(tanker);
+    let Ok(snap) = node.snapshot() else {
+        return (None, None);
+    };
+    snap.foreign_twins
+        .iter()
+        .flat_map(|twin| &twin.objects)
+        .find(|obj| obj.iri == target_iri)
+        .map_or((None, None), |obj| {
+            let status = obj
+                .properties
+                .get("asset_status")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            (status, Some(obj.withdrawn))
+        })
+}
+
+fn error_status(err: &AdapterError) -> &'static str {
+    match err {
+        AdapterError::Withdrawn(_) => "409 Conflict",
+        _ => "500 Internal Server Error",
+    }
+}
+
+async fn handle_demo_maintenance(demo: &DemoState) -> (&'static str, String) {
+    let _guard = demo.refresh_lock.lock().await;
+    let version = match demo
+        .org1
+        .update_asset_status(demo.tanker, AssetStatus::Maintenance)
+        .await
+    {
+        Ok(digest) => digest,
+        Err(err) => return (error_status(&err), json_error(&err.to_string())),
+    };
+    let report = match demo.org3.refresh_foreign_objects().await {
+        Ok(report) => report,
+        Err(err) => return ("500 Internal Server Error", json_error(&err.to_string())),
+    };
+    let (observed_status, withdrawn) = find_tanker_state(&demo.org3, &demo.tanker);
+    let body = serde_json::json!({
+        "status": "ok",
+        "asset": WATER_TANKER_LABEL,
+        "iri": object_iri(&demo.tanker),
+        "asset_status": observed_status.as_deref().unwrap_or(AssetStatus::Maintenance.as_str()),
+        "withdrawn": withdrawn.unwrap_or(false),
+        "version": hex::encode(version),
+        "refresh": {
+            "fetched": report.fetched,
+            "withdrawn": report.withdrawn,
+            "failed": report.failed,
+        }
+    });
+    ("200 OK", body.to_string())
+}
+
+async fn handle_demo_withdraw(demo: &DemoState) -> (&'static str, String) {
+    let _guard = demo.refresh_lock.lock().await;
+    let version = match demo.org1.withdraw_object(demo.tanker).await {
+        Ok(digest) => digest,
+        Err(err) => return (error_status(&err), json_error(&err.to_string())),
+    };
+    let report = match demo.org3.refresh_foreign_objects().await {
+        Ok(report) => report,
+        Err(err) => return ("500 Internal Server Error", json_error(&err.to_string())),
+    };
+    let (_observed_status, withdrawn) = find_tanker_state(&demo.org3, &demo.tanker);
+    let body = serde_json::json!({
+        "status": "ok",
+        "asset": WATER_TANKER_LABEL,
+        "iri": object_iri(&demo.tanker),
+        "withdrawn": withdrawn.unwrap_or(true),
+        "version": hex::encode(version),
+        "refresh": {
+            "fetched": report.fetched,
+            "withdrawn": report.withdrawn,
+            "failed": report.failed,
+        }
+    });
+    ("200 OK", body.to_string())
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
     let mut buf = [0u8; 4096];
     let Ok(read) = stream.read(&mut buf).await else {
         return;
@@ -63,28 +234,29 @@ async fn handle_connection(mut stream: TcpStream, node: Arc<RdoNode>) {
         return;
     }
     let request = String::from_utf8_lossy(&buf[..read]);
-    let path = request
+    let mut parts = request
         .lines()
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
+        .map(str::split_whitespace)
+        .into_iter()
+        .flatten();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-    let (status, body) = match path {
-        "/healthz" => ("200 OK", String::from("{\"status\":\"ok\"}")),
-        "/v1/rdo/snapshot" => match node.snapshot() {
-            Ok(snapshot) => match serde_json::to_string(&snapshot) {
-                Ok(json) => ("200 OK", json),
-                Err(err) => (
-                    "500 Internal Server Error",
-                    format!("{{\"error\":\"serialization failed: {err}\"}}"),
-                ),
-            },
-            Err(err) => (
-                "500 Internal Server Error",
-                format!("{{\"error\":\"snapshot failed: {err}\"}}"),
-            ),
-        },
-        _ => ("404 Not Found", String::from("{\"error\":\"not found\"}")),
+    let (status, body) = match (method, path, state.as_ref()) {
+        ("GET", "/healthz", _) => ("200 OK", String::from("{\"status\":\"ok\"}")),
+        ("GET", "/v1/rdo/snapshot", AppState::Single(node)) => snapshot_response(node),
+        ("GET", "/v1/rdo/snapshot", AppState::Demo(demo)) => snapshot_response(&demo.org3),
+        ("POST", "/v1/demo/maintenance", AppState::Demo(demo)) => {
+            handle_demo_maintenance(demo).await
+        }
+        ("POST", "/v1/demo/withdraw", AppState::Demo(demo)) => handle_demo_withdraw(demo).await,
+        (_, "/healthz" | "/v1/rdo/snapshot", _)
+        | (_, "/v1/demo/maintenance" | "/v1/demo/withdraw", AppState::Demo(_)) => {
+            ("405 Method Not Allowed", json_error("method not allowed"))
+        }
+        _ => ("404 Not Found", json_error("not found")),
     };
 
     let response = format!(
@@ -94,21 +266,398 @@ async fn handle_connection(mut stream: TcpStream, node: Arc<RdoNode>) {
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
+/// Starts a loopback TCP relay that searches for paths it does not know, matching
+/// Fabric's `rns_references.rs` harness and `tests/fire_in_the_woods.rs`.
+async fn start_relay() -> Result<(Transport, String), Box<dyn std::error::Error>> {
+    let port = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let mut config = TransportConfig::new("relay", &identity, true);
+    config.set_transport_enabled(true);
+    let transport = Transport::new(config);
+    let manager = transport.iface_manager();
+    let mut guard = manager.lock().await;
+    let addr = format!("127.0.0.1:{port}");
+    let server = TcpServer::new(addr.clone(), manager.clone());
+    let server = guard.spawn(server, TcpServer::spawn);
+    let searching = InterfaceSharedConfig {
+        recursive_prs: Some(true),
+        ..Default::default()
+    };
+    if !guard.set_shared_config(server, searching) {
+        return Err(std::io::Error::other("failed to configure relay shared config").into());
+    }
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok((transport, addr))
+}
+
+async fn wait_for_discovered(
+    node: &RdoNode,
+    expected_count: usize,
+    timeout: Duration,
+) -> Result<Vec<Destination>, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = node.discovered_objects();
+        if found.len() >= expected_count {
+            return Ok(found);
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for {expected_count} discovered objects, got {}",
+                    found.len()
+                ),
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn find_local_object(
+    node: &RdoNode,
+    label: &str,
+) -> Result<Option<Destination>, Box<dyn std::error::Error>> {
+    let snap = node.snapshot()?;
+    for obj in snap.local_twin.objects {
+        if obj.label == label {
+            return Ok(Some(parse_object_iri(&obj.iri)?));
+        }
+    }
+    Ok(None)
+}
+
+fn has_assignment(
+    node: &RdoNode,
+    asset: &Destination,
+    mission: &Destination,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let asset_iri = object_iri(asset);
+    let mission_iri = object_iri(mission);
+    let snap = node.snapshot()?;
+    Ok(snap.relationships.iter().any(|rel| {
+        rel.type_iri == TYPE_ASSIGNED_ASSET
+            && rel.source == asset_iri
+            && rel.destination == mission_iri
+    }))
+}
+
+fn demo_node_config(label: &str, path: &Path, hub: &str) -> RdoNodeConfig {
+    let mut cfg = RdoNodeConfig::new(label, path);
+    cfg.hub_addr = Some(hub.to_owned());
+    cfg.timeout = DEMO_TIMEOUT;
+    cfg
+}
+
+fn create_demo_temp_dir() -> Result<PathBuf, std::io::Error> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "r3akt-fire-in-the-woods-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+async fn seed_org1(org1: &RdoNode) -> Result<Destination, Box<dyn std::error::Error>> {
+    if let Some(tanker) = find_local_object(org1, WATER_TANKER_LABEL)? {
+        return Ok(tanker);
+    }
+    let org1_entity = org1
+        .publish_organization("Forestry Dept", Some("Wildfire suppression unit".into()))
+        .await?;
+    let (tanker, _) = org1
+        .publish_asset(
+            WATER_TANKER_LABEL,
+            Some("5000L fire water tanker".into()),
+            "water_tanker",
+            AssetStatus::Available,
+            Some("5000".into()),
+            Some("liters".into()),
+            Some(org1_entity),
+        )
+        .await?;
+    org1.publish_asset(
+        "Pump Kit Alpha",
+        Some("Portable high-pressure pump kit".into()),
+        "pump",
+        AssetStatus::Available,
+        Some("2".into()),
+        Some("units".into()),
+        Some(org1_entity),
+    )
+    .await?;
+    Ok(tanker)
+}
+
+async fn seed_org2(org2: &RdoNode) -> Result<Destination, Box<dyn std::error::Error>> {
+    if let Some(drone) = find_local_object(org2, THERMAL_DRONE_LABEL)? {
+        return Ok(drone);
+    }
+    let org2_entity = org2
+        .publish_organization("Mountain SAR", Some("Aerial thermal recon & rescue".into()))
+        .await?;
+    let (drone, _) = org2
+        .publish_asset(
+            THERMAL_DRONE_LABEL,
+            Some("IR quadcopter".into()),
+            "drone",
+            AssetStatus::Available,
+            Some("1".into()),
+            Some("unit".into()),
+            Some(org2_entity),
+        )
+        .await?;
+    org2.publish_asset(
+        "4x4 Ambulance",
+        Some("All-terrain medical response vehicle".into()),
+        "vehicle",
+        AssetStatus::Available,
+        Some("1".into()),
+        Some("unit".into()),
+        Some(org2_entity),
+    )
+    .await?;
+    Ok(drone)
+}
+
+async fn seed_org3_mission(org3: &RdoNode) -> Result<Destination, Box<dyn std::error::Error>> {
+    if let Some(mission) = find_local_object(org3, FIRE_MISSION_LABEL)? {
+        return Ok(mission);
+    }
+    org3.publish_organization("Incident Command", Some("Unified wildfire command".into()))
+        .await?;
+    Ok(org3
+        .publish_mission(
+            FIRE_MISSION_LABEL,
+            Some("Sector north wildfire response".into()),
+            "MISSION_ACTIVE",
+        )
+        .await?)
+}
+
+fn verify_owner_statement(
+    node: &RdoNode,
+    object: &Destination,
+    expected_owner: Destination,
+    object_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let record = node
+        .record(object)?
+        .ok_or_else(|| std::io::Error::other(format!("missing replica for {object_label}")))?;
+    let actual_owner = record.statement().map(|stmt| stmt.twin().hash());
+    if actual_owner != Some(expected_owner) {
+        return Err(std::io::Error::other(format!(
+            "OwnerStatement mismatch for {object_label}: expected {}, got {actual_owner:?}",
+            twin_iri(&expected_owner)
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn ensure_assignment(
+    org3: &RdoNode,
+    asset: Destination,
+    mission: Destination,
+    asset_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if has_assignment(org3, &asset, &mission)? {
+        return Ok(());
+    }
+    let (rel_dest, deliveries) = org3.assign_asset(asset, mission).await?;
+    if !deliveries
+        .iter()
+        .any(|d| d.error.is_none() && d.kept.contains(&rel_dest))
+    {
+        return Err(std::io::Error::other(format!(
+            "cross-owner AssignedAsset for {asset_label} was not accepted: {deliveries:?}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+async fn start_demo(data_dir: Option<PathBuf>) -> Result<DemoState, Box<dyn std::error::Error>> {
+    let (root_dir, temp_dir) = if let Some(dir) = data_dir {
+        std::fs::create_dir_all(&dir)?;
+        (dir, None)
+    } else {
+        let dir = create_demo_temp_dir()?;
+        (dir.clone(), Some(dir))
+    };
+
+    let (relay, hub) = start_relay().await?;
+
+    // Start all 3 nodes BEFORE publishing so announce subscriptions are live.
+    let org1 = RdoNode::start(demo_node_config(
+        "org1-forestry",
+        &root_dir.join("org1"),
+        &hub,
+    ))
+    .await?;
+    let org2 = RdoNode::start(demo_node_config("org2-sar", &root_dir.join("org2"), &hub)).await?;
+    let org3 = RdoNode::start(demo_node_config(
+        "org3-incident-cmd",
+        &root_dir.join("org3"),
+        &hub,
+    ))
+    .await?;
+
+    // Closed-Fabric membership: Twin public identities only (zero pre-shared object hashes).
+    let peers = [
+        (org1.twin_public_identity(), org1.label()),
+        (org2.twin_public_identity(), org2.label()),
+        (org3.twin_public_identity(), org3.label()),
+    ];
+    for node in [&org1, &org2, &org3] {
+        for (pub_id, lbl) in peers {
+            node.allow_peer(pub_id, Some(lbl))?;
+        }
+    }
+
+    // Wait for TCP links to the local relay to establish.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let tanker = seed_org1(&org1).await?;
+    let drone = seed_org2(&org2).await?;
+    let mission = seed_org3_mission(&org3).await?;
+
+    wait_for_discovered(&org3, EXPECTED_FOREIGN_OBJECTS, DEMO_TIMEOUT).await?;
+    let report = org3.refresh_foreign_objects().await?;
+    if report.failed > 0 {
+        return Err(std::io::Error::other(format!(
+            "initial foreign refresh had failures: {report:?}"
+        ))
+        .into());
+    }
+
+    verify_owner_statement(&org3, &tanker, org1.twin_id(), WATER_TANKER_LABEL)?;
+    verify_owner_statement(&org3, &drone, org2.twin_id(), THERMAL_DRONE_LABEL)?;
+
+    ensure_assignment(&org3, tanker, mission, WATER_TANKER_LABEL).await?;
+    ensure_assignment(&org3, drone, mission, THERMAL_DRONE_LABEL).await?;
+
+    Ok(DemoState {
+        org1,
+        org2,
+        org3,
+        tanker,
+        drone,
+        mission,
+        refresh_lock: Mutex::new(()),
+        relay,
+        temp_dir,
+    })
+}
+
+fn print_demo_banner(listen: &str, demo: &DemoState) {
+    let base_url = format!("http://{listen}");
+    println!("============================================================");
+    println!("  R3AKT RDO Demo: Fire in the Woods (closed-Fabric, 3 twins)");
+    println!("============================================================");
+    println!("  org1-forestry     : {}", twin_iri(&demo.org1.twin_id()));
+    println!("  org2-sar          : {}", twin_iri(&demo.org2.twin_id()));
+    println!("  org3-incident-cmd : {}", twin_iri(&demo.org3.twin_id()));
+    println!("  Water Tanker #1   : {}", object_iri(&demo.tanker));
+    println!("  Thermal Drone     : {}", object_iri(&demo.drone));
+    println!("  Fire in the Woods : {}", object_iri(&demo.mission));
+    println!("------------------------------------------------------------");
+    println!("  Snapshot URL      : {base_url}/v1/rdo/snapshot");
+    println!("  Dafrion Studio    : dafrion-studio --rdo-snapshot {base_url}");
+    println!("------------------------------------------------------------");
+    println!("  Control Endpoints :");
+    println!("    GET  {base_url}/healthz");
+    println!("    GET  {base_url}/v1/rdo/snapshot");
+    println!("    POST {base_url}/v1/demo/maintenance");
+    println!("    POST {base_url}/v1/demo/withdraw");
+    println!(
+        "  Auto-refresh      : every {}s on org3-incident-cmd",
+        DEMO_REFRESH_INTERVAL.as_secs()
+    );
+    println!("============================================================");
+}
+
+fn spawn_demo_refresh_task(demo: Arc<DemoState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(DEMO_REFRESH_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _guard = demo.refresh_lock.lock().await;
+            if let Err(err) = demo.org3.refresh_foreign_objects().await {
+                eprintln!("periodic org3 refresh error: {err}");
+            }
+        }
+    })
+}
+
+async fn run_server(listener: TcpListener, state: Arc<AppState>) {
+    loop {
+        tokio::select! {
+            accept = listener.accept() => {
+                match accept {
+                    Ok((stream, _)) => {
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            handle_connection(stream, state).await;
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("accept error: {err}");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args().map_err(std::io::Error::other)?;
-    let mut config = RdoNodeConfig::new(args.label, args.data_dir);
+    let listener = TcpListener::bind(&args.listen).await?;
+
+    if args.demo {
+        let demo = Arc::new(start_demo(args.data_dir).await?);
+        print_demo_banner(&args.listen, &demo);
+        let refresh_task = spawn_demo_refresh_task(Arc::clone(&demo));
+
+        run_server(listener, Arc::new(AppState::Demo(Arc::clone(&demo)))).await;
+
+        refresh_task.abort();
+        let _ = refresh_task.await;
+        if let Ok(demo) = Arc::try_unwrap(demo) {
+            let temp_dir = demo.temp_dir;
+            demo.org1.stop().await;
+            demo.org2.stop().await;
+            demo.org3.stop().await;
+            drop(demo.relay);
+            if let Some(dir) = temp_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        return Ok(());
+    }
+
+    let data_dir = args
+        .data_dir
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+    let mut config = RdoNodeConfig::new(args.label, data_dir);
     config.hub_addr = args.hub;
     config.peers = args.peers;
 
     let node = Arc::new(RdoNode::start(config).await?);
-    let listener = TcpListener::bind(&args.listen).await?;
-
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let node = Arc::clone(&node);
-        tokio::spawn(async move {
-            handle_connection(stream, node).await;
-        });
-    }
+    run_server(listener, Arc::new(AppState::Single(node))).await;
+    Ok(())
 }
