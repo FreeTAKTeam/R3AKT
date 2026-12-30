@@ -137,6 +137,7 @@ impl RdoNodeConfig {
 pub struct ClosedFabricPolicy {
     local_owner: PublicIdentity,
     peers: RwLock<BTreeSet<[u8; 64]>>,
+    rejected_writes: AtomicU64,
 }
 
 impl ClosedFabricPolicy {
@@ -154,6 +155,7 @@ impl ClosedFabricPolicy {
         Self {
             local_owner,
             peers: RwLock::new(set),
+            rejected_writes: AtomicU64::new(0),
         }
     }
 
@@ -163,6 +165,12 @@ impl ClosedFabricPolicy {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(peer.0);
+    }
+
+    /// Returns the number of `PROPOSE` and `WITHDRAW` requests rejected by this policy.
+    #[must_use]
+    pub fn rejected_writes_count(&self) -> u64 {
+        self.rejected_writes.load(Ordering::Relaxed)
     }
 
     fn is_member(&self, who: &PublicIdentity) -> bool {
@@ -179,11 +187,19 @@ impl Policy for ClosedFabricPolicy {
     }
 
     fn may_propose(&self, initiator: &PublicIdentity, _object: &Destination) -> bool {
-        *initiator == self.local_owner
+        let allowed = *initiator == self.local_owner;
+        if !allowed {
+            self.rejected_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
     }
 
     fn may_withdraw(&self, initiator: &PublicIdentity, _object: &Destination) -> bool {
-        *initiator == self.local_owner
+        let allowed = *initiator == self.local_owner;
+        if !allowed {
+            self.rejected_writes.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
     }
 
     fn may_read_reference(
@@ -623,6 +639,12 @@ impl RdoNode {
         self.owners.memory_stats()
     }
 
+    /// Returns the number of `PROPOSE` and `WITHDRAW` requests rejected by this node's policy.
+    #[must_use]
+    pub fn rejected_writes_count(&self) -> u64 {
+        self.policy.rejected_writes_count()
+    }
+
     /// Returns point-in-time lazy destination cache stats for the underlying `Transport`.
     #[must_use]
     pub fn lazy_destination_stats(&self) -> LazyDestinationStats {
@@ -1001,13 +1023,11 @@ impl RdoNode {
         Ok(version)
     }
 
-    /// Sends a `Request::read` over the network to a remote object, exercising lazy destination
-    /// resolution and lazy owner activation on the remote node.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if path resolution, Link establishment, or the RPC call fails.
-    pub async fn read_remote(&self, object_dest: Destination) -> Result<OpResult> {
+    async fn send_remote_request(
+        &self,
+        object_dest: Destination,
+        req: &Request,
+    ) -> Result<OpResult> {
         let resolved =
             object::resolve(&self.sync.transport, &object_dest, self.sync.timeout).await?;
         let link = object::open_link(
@@ -1017,10 +1037,30 @@ impl RdoNode {
             self.sync.timeout,
         )
         .await?;
-        let req = Request::read(random_request_id(), object_dest, system_clock() + 120);
-        let result = call(&self.sync.transport, &link, &req, self.sync.timeout).await;
+        let result = call(&self.sync.transport, &link, req, self.sync.timeout).await;
         let _ = self.sync.transport.teardown_link(&link).await;
         Ok(result?)
+    }
+
+    async fn load_or_fetch_record(&self, object_dest: Destination) -> Result<Record> {
+        if let Some(record) = self.record(&object_dest)? {
+            return Ok(record);
+        }
+        if let Some(record) = self.fetch_remote_record(object_dest).await? {
+            return Ok(record);
+        }
+        Err(AdapterError::UnknownObject(object_iri(&object_dest)))
+    }
+
+    /// Sends a `Request::read` over the network to a remote object, exercising lazy destination
+    /// resolution and lazy owner activation on the remote node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if path resolution, Link establishment, or the RPC call fails.
+    pub async fn read_remote(&self, object_dest: Destination) -> Result<OpResult> {
+        let req = Request::read(random_request_id(), object_dest, system_clock() + 120);
+        self.send_remote_request(object_dest, &req).await
     }
 
     /// Fetches a single foreign object's current head record via `RecordFetch`, verifies its
@@ -1082,15 +1122,6 @@ impl RdoNode {
         expected: Digest,
         body: BTreeMap<u64, Value>,
     ) -> Result<OpResult> {
-        let resolved =
-            object::resolve(&self.sync.transport, &object_dest, self.sync.timeout).await?;
-        let link = object::open_link(
-            &self.sync.transport,
-            &self.sync.twin_identity,
-            &resolved,
-            self.sync.timeout,
-        )
-        .await?;
         let req = Request::propose(
             random_request_id(),
             object_dest,
@@ -1098,9 +1129,60 @@ impl RdoNode {
             body,
             system_clock() + 120,
         );
-        let result = call(&self.sync.transport, &link, &req, self.sync.timeout).await;
-        let _ = self.sync.transport.teardown_link(&link).await;
-        Ok(result?)
+        self.send_remote_request(object_dest, &req).await
+    }
+
+    /// Applies an [`EntityUpdate`] patch to a replicated foreign entity and forwards the
+    /// resulting `Request::propose` to the object's owner over RDO, returning the owner's
+    /// [`OpResult`] verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object is unknown, not an entity, withdrawn, fails validation,
+    /// or the owner cannot be reached over RDO.
+    pub async fn propose_entity_update_remote(
+        &self,
+        object_dest: Destination,
+        updates: EntityUpdate,
+    ) -> Result<OpResult> {
+        let record = self.load_or_fetch_record(object_dest).await?;
+        let head = record.revision();
+        if head.relation().is_some() || self.is_relationship_record(&object_dest, &record)? {
+            return Err(AdapterError::Validation("object is not an entity".into()));
+        }
+        if head.is_withdrawal() {
+            return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
+        }
+        let raw_body = head
+            .body
+            .as_ref()
+            .ok_or_else(|| AdapterError::Withdrawn(object_iri(&object_dest)))?;
+        let mut body = EntityBody::from_cbor_map(raw_body)?;
+        apply_entity_update(&mut body, updates)?;
+        let cbor_body = body.to_cbor_map()?;
+        self.propose_remote(object_dest, head.id, cbor_body).await
+    }
+
+    /// Sends a `Request::withdraw` for a foreign object to its owner over RDO, returning the
+    /// owner's [`OpResult`] verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object is unknown, already withdrawn, or the owner cannot be
+    /// reached over RDO.
+    pub async fn withdraw_remote(&self, object_dest: Destination) -> Result<OpResult> {
+        let record = self.load_or_fetch_record(object_dest).await?;
+        let head = record.revision();
+        if head.is_withdrawal() {
+            return Err(AdapterError::Withdrawn(object_iri(&object_dest)));
+        }
+        let req = Request::withdraw(
+            random_request_id(),
+            object_dest,
+            head.id,
+            system_clock() + 120,
+        );
+        self.send_remote_request(object_dest, &req).await
     }
 
     /// Fetches the current head of every discovered foreign object via `RecordFetch`,
