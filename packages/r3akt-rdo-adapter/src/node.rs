@@ -2095,12 +2095,17 @@ fn spawn_sync_task(
     refresh_interval: Option<Duration>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = refresh_interval
-            .map(|period| tokio::time::interval_at(tokio::time::Instant::now() + period, period));
+        let mut interval = refresh_interval.map(|period| {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            // Never burst missed ticks behind a slow/offline peer fetch.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        });
 
         loop {
             if let Some(ticker) = interval.as_mut() {
                 tokio::select! {
+                    biased;
                     () = sync.announce_notify.notified(), if fetch_on_announce => {
                         tokio::time::sleep(ANNOUNCE_FETCH_DEBOUNCE).await;
                         let targets = sync.drain_fresh();
