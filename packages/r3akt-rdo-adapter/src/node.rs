@@ -162,6 +162,7 @@ pub struct RdoNode {
     transport: Arc<Transport>,
     owners: Arc<OwnerService>,
     outbox: Mutex<Outbox>,
+    pending_outbox: StdMutex<Vec<Destination>>,
     last_announce: Mutex<Option<Instant>>,
     discovered: Arc<StdMutex<BTreeSet<Destination>>>,
     peer_online: StdMutex<BTreeMap<Destination, bool>>,
@@ -271,6 +272,7 @@ impl RdoNode {
             transport,
             owners,
             outbox: Mutex::new(outbox),
+            pending_outbox: StdMutex::new(Vec::new()),
             last_announce: Mutex::new(None),
             discovered,
             peer_online: StdMutex::new(BTreeMap::new()),
@@ -419,6 +421,22 @@ impl RdoNode {
         self.publish_entity(body, &name).await
     }
 
+    /// Creates and locally commits an `AssignedAsset` (`Asset -> Mission`) relationship,
+    /// queueing it in the [`Outbox`] without waiting for remote delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if publishing or persisting the relationship fails.
+    pub async fn create_assigned_asset(
+        &self,
+        asset_dest: Destination,
+        mission_dest: Destination,
+    ) -> Result<Destination> {
+        let rel = assigned_asset_relationship(asset_dest, mission_dest);
+        self.publish_relationship(rel, &format!("AssignedAsset:{}", hex::encode(asset_dest)))
+            .await
+    }
+
     /// Creates a locally owned `AssignedAsset` (`Asset -> Mission`) relationship and delivers
     /// it via [`Outbox`] to remote endpoint nodes.
     ///
@@ -430,10 +448,7 @@ impl RdoNode {
         asset_dest: Destination,
         mission_dest: Destination,
     ) -> Result<(Destination, Vec<Delivery>)> {
-        let rel = assigned_asset_relationship(asset_dest, mission_dest);
-        let rel_dest = self
-            .publish_relationship(rel, &format!("AssignedAsset:{}", hex::encode(asset_dest)))
-            .await?;
+        let rel_dest = self.create_assigned_asset(asset_dest, mission_dest).await?;
         let deliveries = self.deliver_outbox().await;
         Ok((rel_dest, deliveries))
     }
@@ -468,7 +483,23 @@ impl RdoNode {
     /// Delivers all queued outbox relationship offers.
     pub async fn deliver_outbox(&self) -> Vec<Delivery> {
         let mut outbox = self.outbox.lock().await;
+        let pending = std::mem::take(
+            &mut *self
+                .pending_outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for dest in pending {
+            outbox.add(&dest);
+        }
         outbox.deliver(self.timeout).await
+    }
+
+    fn enqueue_outbox(&self, dest: Destination) {
+        self.pending_outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(dest);
     }
 
     /// Updates the `asset_status` of a locally owned `Asset` via a signed successor revision.
@@ -567,7 +598,7 @@ impl RdoNode {
         .await?;
 
         if is_rel {
-            self.outbox.lock().await.add(&object_dest);
+            self.enqueue_outbox(object_dest);
         }
         version
     }
@@ -901,7 +932,7 @@ impl RdoNode {
         self.owners.add(owner);
         let registered = object::register(&self.transport, &obj_priv).await;
         self.announce_paced(&registered).await;
-        self.outbox.lock().await.add(&dest);
+        self.enqueue_outbox(dest);
         Ok(dest)
     }
 

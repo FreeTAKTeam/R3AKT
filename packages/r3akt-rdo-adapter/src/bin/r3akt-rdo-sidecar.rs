@@ -56,7 +56,7 @@ enum AppState {
 struct DemoState {
     org1: RdoNode,
     org2: RdoNode,
-    org3: RdoNode,
+    org3: Arc<RdoNode>,
     tanker: Destination,
     drone: Destination,
     mission: Destination,
@@ -295,7 +295,25 @@ fn error_status(err: &AdapterError) -> &'static str {
     }
 }
 
-async fn handle_create_relationship(node: &RdoNode, body: &[u8]) -> (&'static str, String) {
+fn spawn_background_outbox_delivery(
+    node: Arc<RdoNode>,
+    rel_dest: Destination,
+    action: &'static str,
+) {
+    tokio::spawn(async move {
+        let deliveries = node.deliver_outbox().await;
+        for delivery in &deliveries {
+            if let Some(err) = &delivery.error {
+                eprintln!(
+                    "r3akt-rdo-sidecar: outbox {action}delivery warning for {}: {err}",
+                    object_iri(&rel_dest)
+                );
+            }
+        }
+    });
+}
+
+async fn handle_create_relationship(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
     let req: CreateRelationshipRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(err) => {
@@ -325,16 +343,9 @@ async fn handle_create_relationship(node: &RdoNode, body: &[u8]) -> (&'static st
         Err(err) => return ("400 Bad Request", json_error(&err.to_string())),
     };
 
-    match node.assign_asset(source_dest, dest_dest).await {
-        Ok((rel_dest, deliveries)) => {
-            for delivery in &deliveries {
-                if let Some(err) = &delivery.error {
-                    eprintln!(
-                        "r3akt-rdo-sidecar: outbox delivery warning for {}: {err}",
-                        object_iri(&rel_dest)
-                    );
-                }
-            }
+    match node.create_assigned_asset(source_dest, dest_dest).await {
+        Ok(rel_dest) => {
+            spawn_background_outbox_delivery(node, rel_dest, "");
             let response = serde_json::json!({
                 "iri": object_iri(&rel_dest),
                 "type_iri": TYPE_ASSIGNED_ASSET,
@@ -347,7 +358,7 @@ async fn handle_create_relationship(node: &RdoNode, body: &[u8]) -> (&'static st
     }
 }
 
-async fn handle_withdraw_relationship(node: &RdoNode, body: &[u8]) -> (&'static str, String) {
+async fn handle_withdraw_relationship(node: Arc<RdoNode>, body: &[u8]) -> (&'static str, String) {
     let req: WithdrawRelationshipRequest = match serde_json::from_slice(body) {
         Ok(req) => req,
         Err(err) => {
@@ -386,15 +397,7 @@ async fn handle_withdraw_relationship(node: &RdoNode, body: &[u8]) -> (&'static 
         return (error_status(&err), json_error(&err.to_string()));
     }
 
-    let deliveries = node.deliver_outbox().await;
-    for delivery in &deliveries {
-        if let Some(err) = &delivery.error {
-            eprintln!(
-                "r3akt-rdo-sidecar: outbox withdrawal delivery warning for {}: {err}",
-                object_iri(&rel_dest)
-            );
-        }
-    }
+    spawn_background_outbox_delivery(node, rel_dest, "withdrawal ");
 
     let response = serde_json::json!({
         "iri": object_iri(&rel_dest),
@@ -487,18 +490,16 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", "/v1/rdo/snapshot", AppState::Single(node)) => snapshot_response(node),
         ("GET", "/v1/rdo/snapshot", AppState::Demo(demo)) => snapshot_response(&demo.org3),
         ("POST", "/v1/rdo/relationships", AppState::Single(node)) => {
-            handle_create_relationship(node, &request.body).await
+            handle_create_relationship(Arc::clone(node), &request.body).await
         }
         ("POST", "/v1/rdo/relationships", AppState::Demo(demo)) => {
-            let _guard = demo.refresh_lock.lock().await;
-            handle_create_relationship(&demo.org3, &request.body).await
+            handle_create_relationship(Arc::clone(&demo.org3), &request.body).await
         }
         ("POST", "/v1/rdo/relationships/withdraw", AppState::Single(node)) => {
-            handle_withdraw_relationship(node, &request.body).await
+            handle_withdraw_relationship(Arc::clone(node), &request.body).await
         }
         ("POST", "/v1/rdo/relationships/withdraw", AppState::Demo(demo)) => {
-            let _guard = demo.refresh_lock.lock().await;
-            handle_withdraw_relationship(&demo.org3, &request.body).await
+            handle_withdraw_relationship(Arc::clone(&demo.org3), &request.body).await
         }
         ("POST", "/v1/demo/maintenance", AppState::Demo(demo)) => {
             handle_demo_maintenance(demo).await
@@ -809,7 +810,7 @@ async fn start_demo(data_dir: Option<PathBuf>) -> Result<DemoState, Box<dyn std:
     Ok(DemoState {
         org1,
         org2,
-        org3,
+        org3: Arc::new(org3),
         tanker,
         drone,
         mission,
@@ -910,7 +911,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let temp_dir = demo.temp_dir;
             demo.org1.stop().await;
             demo.org2.stop().await;
-            demo.org3.stop().await;
+            if let Ok(org3) = Arc::try_unwrap(demo.org3) {
+                org3.stop().await;
+            }
             drop(demo.relay);
             if let Some(dir) = temp_dir {
                 let _ = std::fs::remove_dir_all(dir);
@@ -929,4 +932,163 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node = Arc::new(RdoNode::start(config).await?);
     run_server(listener, Arc::new(AppState::Single(node))).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r3akt_rdo_adapter::MultiTwinSnapshot;
+
+    async fn send_http_request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_connection(stream, state).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.expect("write req");
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .await
+            .expect("read resp");
+        server.await.expect("server task");
+        response
+    }
+
+    fn split_status_and_body(response: &str) -> (&str, &str) {
+        let (head, body) = response.split_once("\r\n\r\n").expect("http response");
+        let status = head.lines().next().expect("status line");
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relationship_create_and_withdraw_return_without_blocking_on_refresh_or_outbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (relay, _hub) = start_relay().await.expect("start relay");
+
+        let make_cfg = |label: &str, name: &str| {
+            let mut cfg = RdoNodeConfig::new(label, dir.path().join(name));
+            cfg.timeout = DEMO_TIMEOUT;
+            cfg
+        };
+
+        // No hub_addr configured on org3, so deliver_outbox() cannot reach any remote peer
+        // and would stall for DEMO_TIMEOUT (30s) if awaited synchronously.
+        let org1 = RdoNode::start(make_cfg("org1", "org1"))
+            .await
+            .expect("start org1");
+        let org2 = RdoNode::start(make_cfg("org2", "org2"))
+            .await
+            .expect("start org2");
+        let org3 = Arc::new(
+            RdoNode::start(make_cfg("org3", "org3"))
+                .await
+                .expect("start org3"),
+        );
+        let mission = org3
+            .publish_mission("Fire in the Woods", None, "MISSION_ACTIVE")
+            .await
+            .expect("publish mission");
+        let foreign_asset = [0x42u8; 16];
+
+        let demo = Arc::new(DemoState {
+            org1,
+            org2,
+            org3,
+            tanker: foreign_asset,
+            drone: [0x43u8; 16],
+            mission,
+            refresh_lock: Mutex::new(()),
+            relay,
+            temp_dir: None,
+        });
+        let state = Arc::new(AppState::Demo(Arc::clone(&demo)));
+
+        // Hold refresh_lock for the entire test to prove POST endpoints do not wait on it.
+        let _refresh_guard = demo.refresh_lock.lock().await;
+
+        let create_body = serde_json::json!({
+            "type_iri": TYPE_ASSIGNED_ASSET,
+            "source": object_iri(&foreign_asset),
+            "destination": object_iri(&mission),
+        })
+        .to_string();
+
+        let started = Instant::now();
+        let create_resp = send_http_request(
+            Arc::clone(&state),
+            "POST",
+            "/v1/rdo/relationships",
+            &create_body,
+        )
+        .await;
+        let create_elapsed = started.elapsed();
+        assert!(
+            create_elapsed < Duration::from_secs(3),
+            "POST /v1/rdo/relationships took too long: {create_elapsed:?}"
+        );
+        let (status, body) = split_status_and_body(&create_resp);
+        assert_eq!(
+            status, "HTTP/1.1 201 Created",
+            "unexpected response: {body}"
+        );
+        let created: serde_json::Value = serde_json::from_str(body).expect("json body");
+        let rel_iri = created["iri"].as_str().expect("iri").to_owned();
+
+        // Snapshot must immediately include the newly created relationship.
+        let snap_resp = send_http_request(Arc::clone(&state), "GET", "/v1/rdo/snapshot", "").await;
+        let (status, body) = split_status_and_body(&snap_resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let snap: MultiTwinSnapshot = serde_json::from_str(body).expect("snapshot json");
+        let rel = snap
+            .relationships
+            .iter()
+            .find(|r| r.iri == rel_iri)
+            .expect("created relationship must appear immediately in snapshot");
+        assert!(!rel.withdrawn);
+
+        // Withdraw immediately while the background deliver_outbox() from create is still running.
+        let withdraw_body = serde_json::json!({ "iri": rel_iri }).to_string();
+        let started = Instant::now();
+        let withdraw_resp = send_http_request(
+            Arc::clone(&state),
+            "POST",
+            "/v1/rdo/relationships/withdraw",
+            &withdraw_body,
+        )
+        .await;
+        let withdraw_elapsed = started.elapsed();
+        assert!(
+            withdraw_elapsed < Duration::from_secs(3),
+            "POST /v1/rdo/relationships/withdraw took too long: {withdraw_elapsed:?}"
+        );
+        let (status, body) = split_status_and_body(&withdraw_resp);
+        assert_eq!(status, "HTTP/1.1 200 OK", "unexpected response: {body}");
+
+        // Snapshot must immediately show the relationship as withdrawn.
+        let snap_resp = send_http_request(state, "GET", "/v1/rdo/snapshot", "").await;
+        let (status, body) = split_status_and_body(&snap_resp);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let snap: MultiTwinSnapshot = serde_json::from_str(body).expect("snapshot json");
+        let rel = snap
+            .relationships
+            .iter()
+            .find(|r| r.iri == rel_iri)
+            .expect("withdrawn relationship must still appear in snapshot");
+        assert!(rel.withdrawn);
+    }
 }
