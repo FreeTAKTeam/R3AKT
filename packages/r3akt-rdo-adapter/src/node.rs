@@ -443,11 +443,8 @@ impl NodeSync {
             .try_into()
             .ok();
         let mut pacer = self.announce_pacer.lock().await;
-        if let Some(prev) = pacer.last_at {
-            let remaining = MIN_ANNOUNCE_INTERVAL.saturating_sub(prev.elapsed());
-            if !remaining.is_zero() {
-                tokio::time::sleep(remaining).await;
-            }
+        if let Some(remaining) = pacer.last_at.and_then(|prev| announce_wait(prev.elapsed())) {
+            tokio::time::sleep(remaining).await;
         }
         // Reticulum relays compare the 1-second Unix timebase inside `random_blob`
         // (`announce_emitted > path_emitted`); two announces for the same object in
@@ -2299,6 +2296,11 @@ fn spawn_reconnect_task(
     })
 }
 
+/// Time left before the next announce may be sent, or `None` once the interval has expired.
+fn announce_wait(elapsed: Duration) -> Option<Duration> {
+    MIN_ANNOUNCE_INTERVAL.checked_sub(elapsed)
+}
+
 fn random_request_id() -> [u8; 16] {
     use rand_core::{OsRng, RngCore};
     let mut id = [0u8; 16];
@@ -2311,4 +2313,19 @@ fn random_request_id() -> [u8; 16] {
 pub fn object_destination(identity: &PrivateIdentity) -> Destination {
     let signing = SigningIdentity::from_private_bytes(&identity.to_private_key_bytes());
     ObjectIdentity::new(signing.public()).destination()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announce_wait_handles_an_expired_interval() {
+        let tick = Duration::from_millis(1);
+        assert_eq!(announce_wait(Duration::ZERO), Some(MIN_ANNOUNCE_INTERVAL));
+        assert_eq!(announce_wait(Duration::from_millis(599)), Some(tick));
+        assert_eq!(announce_wait(MIN_ANNOUNCE_INTERVAL), Some(Duration::ZERO));
+        assert_eq!(announce_wait(MIN_ANNOUNCE_INTERVAL + tick), None);
+        assert_eq!(announce_wait(Duration::MAX), None);
+    }
 }
