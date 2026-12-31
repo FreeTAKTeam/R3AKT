@@ -245,6 +245,23 @@ impl KeyStore {
         Ok(())
     }
 
+    /// Updates the stored human-readable label for a locally owned object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails.
+    pub fn update_object_label(&self, destination: &Destination, label: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE rdo_object_keys SET label = ?1 WHERE destination = ?2",
+            params![label, &destination[..]],
+        )?;
+        Ok(())
+    }
+
     /// Loads all persisted local object keypairs in creation order.
     ///
     /// # Errors
