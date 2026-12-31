@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rand_core::OsRng;
-use rdo_core::rns::public_identity;
+use rdo_core::rns::{KeyError, KeyProvider, public_identity};
 use rdo_core::{Destination, ObjectIdentity, SigningIdentity};
 use rns_transport::identity::PrivateIdentity;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -184,6 +184,18 @@ impl KeyStore {
         SigningIdentity::from_private_bytes(&self.twin_private)
     }
 
+    /// Returns the Twin's 64-byte public identity.
+    #[must_use]
+    pub fn twin_public_identity(&self) -> rdo_core::PublicIdentity {
+        self.twin_signing_identity().public()
+    }
+
+    /// Returns the Twin's public key encoded as 128 lowercase hex characters.
+    #[must_use]
+    pub fn twin_public_key_hex(&self) -> String {
+        hex::encode(self.twin_public_identity().0)
+    }
+
     /// Generates and persists a fresh, unique private keypair for a new local object.
     ///
     /// # Errors
@@ -243,6 +255,66 @@ impl KeyStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Loads a single persisted local object private key by destination hash (point lookup).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails or the stored private key bytes are invalid.
+    pub fn load_object_private_identity(
+        &self,
+        destination: &Destination,
+    ) -> Result<Option<PrivateIdentity>> {
+        let key_bytes: Option<Vec<u8>> = {
+            let conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            conn.query_row(
+                "SELECT private_key FROM rdo_object_keys WHERE destination = ?1",
+                params![&destination[..]],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        let Some(bytes) = key_bytes else {
+            return Ok(None);
+        };
+        let raw: [u8; 64] = bytes
+            .try_into()
+            .map_err(|_| AdapterError::Validation("corrupt private key length".into()))?;
+        let identity = PrivateIdentity::from_private_key_bytes(&raw)
+            .map_err(|e| AdapterError::Validation(format!("corrupt object private key: {e:?}")))?;
+        Ok(Some(identity))
+    }
+
+    /// Rows that this store has written since it opened.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_changes()
+    }
+
+    /// Whether an owned object is a relationship; `None` if this node has no key for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `SQLite` fails.
+    pub fn object_is_relationship(&self, destination: &Destination) -> Result<Option<bool>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT is_relationship FROM rdo_object_keys WHERE destination = ?1",
+                params![&destination[..]],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Updates the stored human-readable label for a locally owned object.
@@ -514,6 +586,16 @@ impl KeyStore {
     }
 }
 
+impl KeyProvider for KeyStore {
+    fn object_key(
+        &self,
+        object: &Destination,
+    ) -> std::result::Result<Option<PrivateIdentity>, KeyError> {
+        self.load_object_private_identity(object)
+            .map_err(|err| KeyError(err.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +628,15 @@ mod tests {
         assert_eq!(loaded[0].destination, obj_dest_1);
         assert_eq!(loaded[0].label, "Tanker");
         assert_eq!(loaded[0].private_key, raw_key);
+
+        let looked_up = KeyProvider::object_key(&ks2, &obj_dest_1)
+            .unwrap()
+            .expect("key provider must find stored object");
+        assert_eq!(looked_up.to_private_key_bytes(), raw_key);
+        assert!(
+            KeyProvider::object_key(&ks2, &[0x42u8; 16])
+                .unwrap()
+                .is_none()
+        );
     }
 }

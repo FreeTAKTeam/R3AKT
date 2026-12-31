@@ -1034,7 +1034,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 [[package]]
 name = "rdo-core"
 version = "0.23.0"
-source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=de0d7cf767086aa4515390f24f97613db112078d#de0d7cf767086aa4515390f24f97613db112078d"
+source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=065ae8b131f35c46c3fc1da635d630a4c7e9ca2e#065ae8b131f35c46c3fc1da635d630a4c7e9ca2e"
 dependencies = [
  "ed25519-dalek",
  "log",
@@ -1089,7 +1089,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reticulum-rs-core"
 version = "0.23.0"
-source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=de0d7cf767086aa4515390f24f97613db112078d#de0d7cf767086aa4515390f24f97613db112078d"
+source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=065ae8b131f35c46c3fc1da635d630a4c7e9ca2e#065ae8b131f35c46c3fc1da635d630a4c7e9ca2e"
 dependencies = [
  "aes",
  "atomicwrites",
@@ -1110,7 +1110,7 @@ dependencies = [
 [[package]]
 name = "reticulum-rs-transport"
 version = "0.23.0"
-source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=de0d7cf767086aa4515390f24f97613db112078d#de0d7cf767086aa4515390f24f97613db112078d"
+source = "git+https://github.com/FreeTAKTeam/LXMF-rs?rev=065ae8b131f35c46c3fc1da635d630a4c7e9ca2e#065ae8b131f35c46c3fc1da635d630a4c7e9ca2e"
 dependencies = [
  "aes",
  "base64 0.22.1",
