@@ -137,8 +137,8 @@ export default function Home() {
     { name: "Fabric / RNS", meta: `${t("Stable", "Stabile")} · ${lxmfStable.tag}`, url: lxmfStable.notes },
     { name: "YARA", meta: `Desktop · ${yaraRelease.tag}`, url: yaraRelease.notes },
     { name: "ATN BinoX plugin", meta: `Android APK · ${remPluginVersions.atn}`, url: remAsset("atn-rangefinder.apk") },
-    { name: "RCH Python", meta: `${t("Published", "Pubblicato")} · ${rchPython.tag}`, url: rchPython.notes },
-    { name: "RCH 3.0 Rust", meta: `Server + desktop · ${rchRust.tag.slice(1)}`, url: rchRust.notes },
+    { name: "RCH", meta: `Server + desktop · ${rchRust.version}`, url: rchRust.notes },
+    { name: "RCH Python", meta: `${t("Earlier edition", "Edizione precedente")} · ${rchPython.tag}`, url: rchPython.notes },
   ];
 
   return (
@@ -365,7 +365,7 @@ export default function Home() {
               <li><span>02</span> {t("Checklist templates and per-peer sync", "Modelli di checklist e sincronizzazione per nodo")}</li>
               <li><span>03</span> {t("Shared markers and provisional sensor geometry", "Marker condivisi e geometria dei sensori in anteprima")}</li>
               <li><span>04</span> {t("RNode and radio link support", "Supporto RNode e collegamenti radio")}</li>
-              <li><span>05</span> {t("Vehicle HUD on the windshield", "Vehicle HUD sul parabrezza")}</li>
+              <li><span>05</span> {t("Vehicle HUD and live video from the phone’s camera", "Vehicle HUD e video in diretta dalla fotocamera del telefono")}</li>
             </ul>
             <div className="product-links">
               <a href={remAsset("rem-complete.apk")} target="_blank" rel="noreferrer"><DownloadIcon /> Complete APK</a>
@@ -378,25 +378,25 @@ export default function Home() {
           <article className="product-card rch-card">
             <div className="product-topline">
               <span className="product-code"><small><R3AKTName /> /</small> RCH</span>
-              <span className="release-badge"><i /> PYTHON · {rchPython.tag}</span>
+              <span className="release-badge"><i /> RELEASE · {rchRust.version}</span>
             </div>
             <div className="product-logo rch-logo">
               <img src={`${BASE_PATH}rch-logo.png`} alt="RCH logo" />
             </div>
             <p className="product-type">COMMUNITY HUB / SERVER</p>
             <h3>Reticulum Community Hub</h3>
-            <p className="product-description">{t(`Test RCH 3.0 ${rchRust.label} on a Windows or Linux desktop, or run the server on Windows, macOS, Linux or Raspberry Pi. Python 2.9 remains available for existing deployments.`, `Prova RCH 3.0 ${rchRust.label} su desktop Windows o Linux oppure avvia il server su Windows, macOS, Linux o Raspberry Pi. Python 2.9 resta disponibile per le installazioni esistenti.`)}</p>
-            <p className="rch-edition-note">{t("PUBLISHED", "PUBBLICATO")} / Python {rchPython.tag} · RC / Rust {rchRust.tag.slice(1)}</p>
+            <p className="product-description">{t(`Install RCH ${rchRust.version} on a Windows or Linux desktop, or run the server on Windows, macOS, Linux or Raspberry Pi. Python 2.9 remains available for existing deployments.`, `Installa RCH ${rchRust.version} su desktop Windows o Linux oppure avvia il server su Windows, macOS, Linux o Raspberry Pi. Python 2.9 resta disponibile per le installazioni esistenti.`)}</p>
+            <p className="rch-edition-note">{t("PUBLISHED", "PUBBLICATO")} / Rust {rchRust.version} · Python {rchPython.tag}</p>
             <ul>
               <li><span>01</span> {t("Shared topics, groups and missions", "Topic, gruppi e missioni condivise")}</li>
               <li><span>02</span> {t("Telemetry and operational picture", "Telemetria e quadro operativo")}</li>
               <li><span>03</span> {t("Federation and TAK interoperability", "Federazione e interoperabilità TAK")}</li>
               <li><span>04</span> {t("Cross-platform server and desktop", "Server e desktop multipiattaforma")}</li>
-              <li><span>05</span> {t(`Live video wall in Rust ${rchRust.label}`, `Parete di video in diretta in Rust ${rchRust.label}`)}</li>
+              <li><span>05</span> {t("Live video wall in the browser", "Parete di video in diretta nel browser")}</li>
             </ul>
             <div className="product-links">
-              <a href={rchPython.notes} target="_blank" rel="noreferrer"><DownloadIcon /> {t("Python release", "Release Python")}</a>
-              <a href={rchRust.notes} target="_blank" rel="noreferrer">Rust {rchRust.label}</a>
+              <a href={rchRust.notes} target="_blank" rel="noreferrer"><DownloadIcon /> RCH {rchRust.version}</a>
+              <a href={rchPython.notes} target="_blank" rel="noreferrer">{t("Python release", "Release Python")}</a>
               <a href={RCH_REPO} target="_blank" rel="noreferrer"><GithubIcon /> Repository</a>
             </div>
           </article>
@@ -453,7 +453,7 @@ export default function Home() {
             <p className="section-kicker">05 / {t("HOW IT WORKS", "COME FUNZIONA")}</p>
             <h2>{t("A network that adapts", "Una rete che si adatta")}<br /><span>{t("to the available link.", "al collegamento disponibile.")}</span></h2>
           </div>
-          <p>{t(`The Reticulum protocol is implemented here by FreeTAKTeam’s Fabric Rust stack. REM embeds it locally; the RCH 3.0 Rust ${rchRust.label} uses the daemon and typed SDK; YARA uses the daemon’s HTTP/WebSocket adapter. Applications share the networking foundation while retaining their own workflows.`, `Il protocollo Reticulum è implementato qui dallo stack Rust Fabric di FreeTAKTeam. REM lo integra localmente; RCH 3.0 Rust ${rchRust.label} usa daemon e SDK tipizzato; YARA usa l’adattatore HTTP/WebSocket. Le applicazioni condividono la base di rete mantenendo i propri flussi.`)}</p>
+          <p>{t(`The Reticulum protocol is implemented here by FreeTAKTeam’s Fabric Rust stack. REM embeds it locally; RCH ${rchRust.version} uses the daemon and typed SDK; YARA uses the daemon’s HTTP/WebSocket adapter. Applications share the networking foundation while retaining their own workflows.`, `Il protocollo Reticulum è implementato qui dallo stack Rust Fabric di FreeTAKTeam. REM lo integra localmente; RCH ${rchRust.version} usa daemon e SDK tipizzato; YARA usa l’adattatore HTTP/WebSocket. Le applicazioni condividono la base di rete mantenendo i propri flussi.`)}</p>
         </div>
 
         <div className="architecture-panel">
@@ -470,7 +470,7 @@ export default function Home() {
             <div className="arch-link"><i /><b>ROUTED</b><i /></div>
             <div className="arch-node endpoint">
               <span>03</span><i className="server-shape" />
-              <strong>RCH 3.0</strong><small>RUST EDITION / {rchRust.label}</small>
+              <strong>RCH 3.0</strong><small>RUST EDITION / {rchRust.version}</small>
             </div>
           </div>
           <div className="transport-list">
