@@ -12,7 +12,7 @@ const base = normalizeBase(process.env.PAGES_BASE_PATH);
 const fabric = JSON.parse(readFileSync("app/fabric-release.json", "utf8"));
 
 test("export includes meaningful content before JavaScript runs", () => {
-  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", fabric.tag, "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "YARA/releases/tag/v2.0.1", "Amazfit T-Rex 2 &amp; T-Rex 3 Pro", "1.10.1", "v3.0.0-rc.5", "Vehicle HUD", "Team live video", "Reticulum Distributed Objects", "In development", "R3AKT SIGIL", "R3AKT UAS", "0.1.0 (alpha)", "0.1.0-alpha.1", "srQTixyQQUE", "pfzheybPAuM", "27 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
+  for (const text of ["LXMF-rs", "Rust RNS", "Our RNS implementation.", fabric.tag, "Essential mode", "Put the stack", "Reticulum packet pack", "goTenna", "ATN BinoX", "REM Watch Status plugin", "Drone control over Reticulum", "YARA/releases/tag/v2.0.2", "Amazfit T-Rex 2 &amp; T-Rex 3 Pro", "reticulum_mobile_emergency_management/releases/tag/1.11.1", "releases/download/1.11.1/phone-camera.apk", "Reticulum-Community-Hub/releases/tag/v3.0.0\"", "Vehicle HUD", "Team live video", "Reticulum Distributed Objects", "In development", "R3AKT SIGIL", "R3AKT UAS", "sigil/releases/tag/v0.2.0", "r3akt-uas/releases/tag/v0.2.2", "srQTixyQQUE", "pfzheybPAuM", "31 DEC 2026"]) assert.ok(html.includes(text), `Missing ${text}`);
   assert.ok(!html.includes('name="codex-preview"'));
   assert.ok(existsSync(path.join(root, ".nojekyll")));
 });
