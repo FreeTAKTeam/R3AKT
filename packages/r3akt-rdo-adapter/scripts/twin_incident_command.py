@@ -66,6 +66,75 @@ def main() -> int:
     mission_iri = mission["iri"]
     log_step(TWIN_NAME, f"created Mission '{MISSION_NAME}' iri={mission_iri} status=ACTIVE")
 
+    evac_mission = client.create_object(
+        {
+            "type_iri": TYPE_MISSION,
+            "name": "Evacuate Cedar Ridge",
+            "description": "Civilian evacuation along Cedar Ridge corridor",
+            "mission_status": "ACTIVE",
+            "owner_org_iri": org["iri"],
+        }
+    )
+    log_step(
+        TWIN_NAME,
+        f"created Mission '{evac_mission['label']}' iri={evac_mission['iri']} status=ACTIVE",
+    )
+
+    command_assets: list[dict[str, str]] = []
+    for spec in (
+        {
+            "name": "Command Vehicle #1",
+            "description": "Mobile incident command post vehicle",
+            "asset_type": "vehicle",
+            "asset_status": "IN_USE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+        {
+            "name": "Satellite Terminal #1",
+            "description": "Off-grid satellite communications uplink",
+            "asset_type": "radio",
+            "asset_status": "AVAILABLE",
+            "quantity": "2",
+            "unit": "units",
+        },
+        {
+            "name": "Field Generator #1",
+            "description": "Portable ICP power generator",
+            "asset_type": "equipment",
+            "asset_status": "AVAILABLE",
+            "quantity": "2",
+            "unit": "units",
+        },
+        {
+            "name": "Mobile Weather Station",
+            "description": "Wind and humidity telemetry unit",
+            "asset_type": "sensor",
+            "asset_status": "AVAILABLE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+    ):
+        asset = client.create_object(
+            {
+                "type_iri": TYPE_ASSET,
+                "owner_org_iri": org["iri"],
+                **spec,
+            }
+        )
+        command_assets.append(asset)
+        log_step(
+            TWIN_NAME,
+            f"created Asset '{spec['name']}' iri={asset['iri']} status={spec['asset_status']}",
+        )
+
+    for asset in command_assets[:2]:
+        rel = client.create_relationship(TYPE_ASSIGNED_ASSET, asset["iri"], mission_iri)
+        log_step(
+            TWIN_NAME,
+            f"assigned '{asset['label']}' -> '{MISSION_NAME}' rel_iri={rel['iri']}",
+        )
+
     tanker = wait_until(
         lambda: find_object_by_label(client.snapshot(), TANKER_NAME, TYPE_ASSET),
         timeout=args.timeout,

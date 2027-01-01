@@ -62,6 +62,60 @@ def main() -> int:
     tanker_iri = tanker["iri"]
     log_step(TWIN_NAME, f"created Asset '{TANKER_NAME}' iri={tanker_iri} status=AVAILABLE")
 
+    for spec in (
+        {
+            "name": "Brush Engine #1",
+            "description": "Type 3 wildland brush engine",
+            "asset_type": "vehicle",
+            "asset_status": "AVAILABLE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+        {
+            "name": "Pump Kit Alpha",
+            "description": "Portable high-pressure fire pump kit",
+            "asset_type": "pump",
+            "asset_status": "AVAILABLE",
+            "quantity": "2",
+            "unit": "units",
+        },
+        {
+            "name": "Bulldozer D6",
+            "description": "Tracked fireline containment dozer",
+            "asset_type": "vehicle",
+            "asset_status": "IN_USE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+        {
+            "name": "Fire Hose Set #4",
+            "description": "Forestry suppression hose cache",
+            "asset_type": "hose",
+            "asset_status": "AVAILABLE",
+            "quantity": "300",
+            "unit": "meters",
+        },
+        {
+            "name": "Chainsaw Crew Kit",
+            "description": "Timber-clearing sawyer equipment pack",
+            "asset_type": "equipment",
+            "asset_status": "AVAILABLE",
+            "quantity": "4",
+            "unit": "units",
+        },
+    ):
+        asset = client.create_object(
+            {
+                "type_iri": TYPE_ASSET,
+                "owner_org_iri": org["iri"],
+                **spec,
+            }
+        )
+        log_step(
+            TWIN_NAME,
+            f"created Asset '{spec['name']}' iri={asset['iri']} status={spec['asset_status']}",
+        )
+
     wait_until(
         lambda: initial_graph_from_snapshot(client.snapshot()),
         timeout=args.timeout,

@@ -66,6 +66,52 @@ def main() -> int:
     )
     log_step(TWIN_NAME, f"created Asset '{DRONE_NAME}' iri={drone['iri']} status=AVAILABLE")
 
+    for spec in (
+        {
+            "name": "Rescue Helicopter #1",
+            "description": "Hoist-equipped aerial extraction helicopter",
+            "asset_type": "helicopter",
+            "asset_status": "AVAILABLE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+        {
+            "name": "4x4 Ambulance",
+            "description": "All-terrain medical response vehicle",
+            "asset_type": "vehicle",
+            "asset_status": "AVAILABLE",
+            "quantity": "1",
+            "unit": "unit",
+        },
+        {
+            "name": "Medical Kit Bravo",
+            "description": "Field trauma and burn-care pack",
+            "asset_type": "medical",
+            "asset_status": "AVAILABLE",
+            "quantity": "10",
+            "unit": "units",
+        },
+        {
+            "name": "Rope Rescue Kit",
+            "description": "High-angle canyon extraction gear",
+            "asset_type": "equipment",
+            "asset_status": "AVAILABLE",
+            "quantity": "4",
+            "unit": "units",
+        },
+    ):
+        asset = client.create_object(
+            {
+                "type_iri": TYPE_ASSET,
+                "owner_org_iri": org["iri"],
+                **spec,
+            }
+        )
+        log_step(
+            TWIN_NAME,
+            f"created Asset '{spec['name']}' iri={asset['iri']} status={spec['asset_status']}",
+        )
+
     graph = wait_until(
         lambda: initial_graph_from_snapshot(client.snapshot()),
         timeout=args.timeout,
