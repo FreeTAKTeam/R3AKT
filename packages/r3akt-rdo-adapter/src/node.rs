@@ -2065,18 +2065,20 @@ async fn spawn_backbone_client(
     let manager_handle = transport.iface_manager();
     let mut manager = manager_handle.lock().await;
     let iface_addr = manager.spawn(client, TcpClient::spawn);
-    if network_name.is_some() || network_passphrase.is_some() {
-        let shared_config = InterfaceSharedConfig {
-            network_name: network_name.map(str::to_owned),
-            passphrase: network_passphrase.map(str::to_owned),
-            ..InterfaceSharedConfig::default()
-        };
-        if !manager.set_shared_config(iface_addr, shared_config) {
-            manager.stop_interface(iface_addr);
-            return Err(AdapterError::Validation(
-                "failed to apply IFAC configuration to backbone interface".into(),
-            ));
-        }
+    let shared_config = InterfaceSharedConfig {
+        network_name: network_name.map(str::to_owned),
+        passphrase: network_passphrase.map(str::to_owned),
+        // Every announce of every peer arrives over this one interface. Two peers that create
+        // objects together pass the 3 Hz limit for new interfaces, and the rest would then be
+        // held and released one every 5 s. The backbone still limits each Twin on its own.
+        ingress_control: Some(false),
+        ..InterfaceSharedConfig::default()
+    };
+    if !manager.set_shared_config(iface_addr, shared_config) {
+        manager.stop_interface(iface_addr);
+        return Err(AdapterError::Validation(
+            "failed to configure the backbone interface".into(),
+        ));
     }
     Ok((status_handle, reconnect_rx))
 }
