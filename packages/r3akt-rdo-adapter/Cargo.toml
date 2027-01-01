@@ -16,8 +16,8 @@ path = "src/bin/r3akt-rdo-sidecar.rs"
 hex = "0.4"
 log = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
-rdo-core = { git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "065ae8b131f35c46c3fc1da635d630a4c7e9ca2e", features = ["rns", "sqlite"] }
-rns-transport = { package = "reticulum-rs-transport", git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "065ae8b131f35c46c3fc1da635d630a4c7e9ca2e" }
+rdo-core = { git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "e040a89567059e9861363b4f4272909dc4014daf", features = ["rns", "sqlite"] }
+rns-transport = { package = "reticulum-rs-transport", git = "https://github.com/FreeTAKTeam/LXMF-rs", rev = "e040a89567059e9861363b4f4272909dc4014daf" }
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

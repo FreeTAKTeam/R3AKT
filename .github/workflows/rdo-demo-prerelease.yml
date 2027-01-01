@@ -1,0 +1,143 @@
+name: RDO Demo Prerelease
+
+on:
+  push:
+    tags:
+      - 'rdo-demo-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Prerelease tag name (e.g. rdo-demo-v0.1.0-rc.1)'
+        required: true
+        default: 'rdo-demo-v0.1.0-rc.1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            bin_ext: ''
+            archive_ext: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            bin_ext: '.exe'
+            archive_ext: zip
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build r3akt-rdo-sidecar (release)
+        run: cargo build --release --locked -p r3akt-rdo-adapter --bin r3akt-rdo-sidecar
+
+      - name: Package bundle (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="r3akt-rdo-demo-${TAG}-${{ matrix.target_name }}"
+          mkdir -p "${STAGE}/scripts" "${STAGE}/config"
+          cp "target/release/r3akt-rdo-sidecar" "${STAGE}/"
+          cp packages/r3akt-rdo-adapter/scripts/*.py "${STAGE}/scripts/"
+          cp packages/r3akt-rdo-adapter/config/backbone.toml "${STAGE}/config/"
+          cp packages/r3akt-rdo-adapter/README.md "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = "r3akt-rdo-demo-$tag-${{ matrix.target_name }}"
+          New-Item -ItemType Directory -Force -Path "$stage\scripts", "$stage\config" | Out-Null
+          Copy-Item "target\release\r3akt-rdo-sidecar.exe" "$stage\"
+          Copy-Item "packages\r3akt-rdo-adapter\scripts\*.py" "$stage\scripts\"
+          Copy-Item "packages\r3akt-rdo-adapter\config\backbone.toml" "$stage\config\"
+          Copy-Item "packages\r3akt-rdo-adapter\README.md" "$stage\"
+          Compress-Archive -Path "$stage" -DestinationPath "$stage.zip" -Force
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r3akt-rdo-demo-${{ matrix.target_name }}
+          path: r3akt-rdo-demo-*.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum r3akt-rdo-demo-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          printf '%s\n' \
+            'Pre-release demo bundles for **R3AKT RDO** (`r3akt-rdo-sidecar`, three-twin Python scripts, `backbone.toml`, and runbook `README.md`) built for **Linux x86_64** and **Windows x86_64**.' \
+            '' \
+            '### Contents' \
+            '- `r3akt-rdo-sidecar` (`.exe` on Windows)' \
+            '- `scripts/rdo_client.py`, `scripts/twin_forestry.py`, `scripts/twin_sar.py`, `scripts/twin_incident_command.py`, `scripts/run_three_twins.py`' \
+            '- `config/backbone.toml`' \
+            '- `README.md` (single-machine and 3-machine LAN runbook)' \
+            '' \
+            'See `README.md` Section 6 for the 3-machine LAN setup (Ubuntu backbone + Windows/Linux twins with shared IFAC passphrase and NTP clock sync).' \
+            > release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --prerelease \
+              --target "${{ github.sha }}" \
+              --title "R3AKT RDO Demo ${TAG}" \
+              --notes-file release_notes.md
+          fi

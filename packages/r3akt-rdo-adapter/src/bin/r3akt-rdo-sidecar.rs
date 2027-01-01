@@ -513,6 +513,7 @@ fn rdo_status_name(status: Status) -> &'static str {
         Status::NotAuthorized => "NOT_AUTHORIZED",
         Status::NotFound => "NOT_FOUND",
         Status::Error => "ERROR",
+        _ => "UNKNOWN",
     }
 }
 
@@ -563,7 +564,8 @@ fn remote_op_response(dest: &Destination, result: &OpResult) -> (&'static str, S
             })
             .to_string(),
         ),
-        Status::Error => (
+        // `Error`, and any status that a later Fabric adds.
+        _ => (
             "502 Bad Gateway",
             serde_json::json!({
                 "error": format!("owner rejected request: {status_name}"),

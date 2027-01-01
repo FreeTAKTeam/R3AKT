@@ -315,3 +315,41 @@ async fn second_twin_hears_empty_announce_and_verifies_every_change_kind() {
     owner.stop().await;
     observer.stop().await;
 }
+
+/// The announces of all peers reach a Twin over one interface, so they can come close together
+/// although each peer paces its own. The Twin must not hold them: it would then learn of a new
+/// object only after half a minute or more, one every 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twin_hears_a_burst_of_new_objects_at_once() {
+    const OBJECTS: usize = 12;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (backbone, hub) = start_relay().await;
+    let mut cfg = RdoNodeConfig::new("observer", dir.path().join("observer"));
+    cfg.hub_addr = Some(hub);
+    cfg.timeout = TIMEOUT;
+    let observer = RdoNode::start(cfg).await.expect("start observer");
+    // Allow the TCP client link to settle.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    for _ in 0..OBJECTS {
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let object = rdo_core::rns::object::register(&backbone, &identity).await;
+        backbone.send_announce(&object, None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let deadline = Instant::now() + ANNOUNCE_TIMEOUT;
+    loop {
+        let heard = observer.discovered_objects().len();
+        if heard == OBJECTS {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "heard {heard} of {OBJECTS} new objects"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    observer.stop().await;
+}
